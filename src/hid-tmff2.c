@@ -807,11 +807,104 @@ static void tmff2_remove(struct hid_device *hdev)
 	kfree(tmff2);
 }
 
+static int tmff2_raw_event(struct hid_device *hdev,
+						   struct hid_report *report, u8 *data, int size)
+{
+	struct tmff2_device_entry *tmff2 = tmff2_from_hdev(hdev);
+	static const unsigned int encoder_keys[4][2] = {
+		{ BTN_TRIGGER_HAPPY1, BTN_TRIGGER_HAPPY2 }, /* green  - / + */
+		{ BTN_TRIGGER_HAPPY3, BTN_TRIGGER_HAPPY4 }, /* red    - / + */
+		{ BTN_TRIGGER_HAPPY5, BTN_TRIGGER_HAPPY6 }, /* blue   - / + */
+		{ BTN_TRIGGER_HAPPY7, BTN_TRIGGER_HAPPY8 }, /* yellow - / + */
+	};
+	static const unsigned int encoder_press_keys[4] = {
+		BTN_TRIGGER_HAPPY9,  /* green */
+		BTN_TRIGGER_HAPPY10, /* red */
+		BTN_TRIGGER_HAPPY11, /* blue */
+		BTN_TRIGGER_HAPPY12, /* yellow */
+	};
+	int i;
+
+	if (!tmff2 || !tmff2->input_dev)
+		return 0;
+
+	/*
+	 * T-GT II in T300-compatible mode (044f:b66d):
+	 * Report ID 1, 64 bytes total.
+	 * Bytes 54..57 contain the four rotary encoders:
+	 * bit 7 = push button, bits 0..6 = rotary counter.
+	 */
+	if (hdev->product != TMT300RS_PS4_NORM_ID ||
+		size < 58 || data[0] != 0x01)
+		return 0;
+
+	if (!tmff2->tgt2_encoder_initialized) {
+		for (i = 0; i < 4; i++)
+			tmff2->tgt2_encoder_prev[i] = data[54 + i];
+
+		tmff2->tgt2_encoder_initialized = true;
+		return 0;
+	}
+
+	for (i = 0; i < 4; i++) {
+		u8 old_raw = tmff2->tgt2_encoder_prev[i];
+		u8 new_raw = data[54 + i];
+		u8 old = old_raw & 0x7f;
+		u8 new = new_raw & 0x7f;
+		u8 diff = (new - old) & 0x7f;
+		bool old_pressed = old_raw & 0x80;
+		bool new_pressed = new_raw & 0x80;
+
+		/* Physical push switch changed state. */
+		if (old_pressed != new_pressed) {
+			input_report_key(tmff2->input_dev,
+							 encoder_press_keys[i],
+					new_pressed);
+			input_sync(tmff2->input_dev);
+		}
+
+		/*
+		 * Bits 0..6 form a wrapping 7-bit rotary counter.
+		 * 1..63 = clockwise/right
+		 * 65..127 = counter-clockwise/left
+		 */
+		if (diff) {
+			if (diff < 64) {
+				input_report_key(tmff2->input_dev,
+								 encoder_keys[i][1], 1);
+				input_sync(tmff2->input_dev);
+				input_report_key(tmff2->input_dev,
+								 encoder_keys[i][1], 0);
+				input_sync(tmff2->input_dev);
+			} else {
+				input_report_key(tmff2->input_dev,
+								 encoder_keys[i][0], 1);
+				input_sync(tmff2->input_dev);
+				input_report_key(tmff2->input_dev,
+								 encoder_keys[i][0], 0);
+				input_sync(tmff2->input_dev);
+			}
+		}
+
+		tmff2->tgt2_encoder_prev[i] = new_raw;
+	}
+
+	return 0;
+}
+
 static int tmff2_input_configured(struct hid_device *hdev,
 				  struct hid_input *hidinput)
 {
 	struct input_dev *input = hidinput->input;
 	int axis;
+
+	if (hdev->product == TMT300RS_PS4_NORM_ID) {
+		int key;
+
+		for (key = BTN_TRIGGER_HAPPY1;
+			 key <= BTN_TRIGGER_HAPPY12; key++)
+			 input_set_capability(input, EV_KEY, key);
+	}
 
 	if (!input->absinfo)
 		return 0;
@@ -852,6 +945,7 @@ static struct hid_driver tmff2_driver = {
 	.remove = tmff2_remove,
 	.report_fixup = tmff2_report_fixup,
 	.input_configured = tmff2_input_configured,
+	.raw_event = tmff2_raw_event,
 };
 module_hid_driver(tmff2_driver);
 
