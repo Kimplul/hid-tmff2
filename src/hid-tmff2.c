@@ -744,16 +744,26 @@ static int tmff2_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		goto hid_err;
 	}
 
-	tmff2->input_dev = list_entry(hdev->inputs.next, struct hid_input, list)->input;
-
-	if ((ret = tmff2_wheel_init(tmff2))) {
-		hid_err(hdev, "init failed\n");
+	/*
+	 * tmff2_input_configured() has set up force feedback while
+	 * hid_hw_start() connected the input device. Without an input device
+	 * there is nothing to drive.
+	 */
+	if (!(hdev->claimed & HID_CLAIMED_INPUT) || !tmff2->input_dev) {
+		hid_err(hdev, "no input device\n");
+		ret = -ENODEV;
 		goto init_err;
 	}
 
 	return 0;
 
 init_err:
+	if (tmff2->input_dev) {
+		tmff2->allow_scheduling = 0;
+		cancel_delayed_work_sync(&tmff2->work);
+		tmff2_remove_files(tmff2);
+		kfree(tmff2->states);
+	}
 	hid_hw_stop(hdev);
 hid_err:
 	tmff2->wheel_destroy(tmff2->data);
@@ -804,9 +814,11 @@ static void tmff2_remove(struct hid_device *hdev)
 static int tmff2_input_configured(struct hid_device *hdev,
 				  struct hid_input *hidinput)
 {
+	struct tmff2_device_entry *tmff2 = hid_get_drvdata(hdev);
 	struct input_dev *input = hidinput->input;
-	int axis;
+	int axis, ret;
 
+	/* only the input with the axes is the wheel */
 	if (!input->absinfo)
 		return 0;
 
@@ -816,6 +828,25 @@ static int tmff2_input_configured(struct hid_device *hdev,
 
 		input_abs_set_fuzz(input, axis, 0);
 		input_abs_set_flat(input, axis, 0);
+	}
+
+	if (!tmff2 || tmff2->input_dev)
+		return 0;
+
+	/*
+	 * Set up force feedback and the open/close callbacks here, before
+	 * hid-input registers the input device. Once it is registered, user
+	 * space can open it at any time. An opener that comes before our
+	 * callbacks are set would get the plain hid-input open, the wheel
+	 * never receives the open command and force feedback stays off until
+	 * all users have closed the device.
+	 */
+	tmff2->input_dev = input;
+	ret = tmff2_wheel_init(tmff2);
+	if (ret) {
+		hid_err(hdev, "init failed\n");
+		tmff2->input_dev = NULL;
+		return ret;
 	}
 
 	return 0;
