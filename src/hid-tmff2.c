@@ -581,6 +581,29 @@ gain_err:
 	return ret;
 }
 
+static void tmff2_remove_files(struct tmff2_device_entry *tmff2)
+{
+	struct device *dev = &tmff2->hdev->dev;
+
+	if (tmff2->params & PARAM_FRICTION_LEVEL)
+		device_remove_file(dev, &dev_attr_friction_level);
+
+	if (tmff2->params & PARAM_DAMPER_LEVEL)
+		device_remove_file(dev, &dev_attr_damper_level);
+
+	if (tmff2->params & PARAM_SPRING_LEVEL)
+		device_remove_file(dev, &dev_attr_spring_level);
+
+	if (tmff2->params & PARAM_RANGE)
+		device_remove_file(dev, &dev_attr_range);
+
+	if (tmff2->params & PARAM_ALT_MODE)
+		device_remove_file(dev, &dev_attr_alternate_modes);
+
+	if (tmff2->params & PARAM_GAIN)
+		device_remove_file(dev, &dev_attr_gain);
+}
+
 static int tmff2_wheel_init(struct tmff2_device_entry *tmff2)
 {
 	int ret, i;
@@ -762,7 +785,6 @@ static const __u8 *tmff2_report_fixup(struct hid_device *hdev, __u8 *rdesc,
 static void tmff2_remove(struct hid_device *hdev)
 {
 	struct tmff2_device_entry *tmff2 = tmff2_from_hdev(hdev);
-	struct device *dev;
 
 	if (!tmff2)
 		return;
@@ -770,24 +792,7 @@ static void tmff2_remove(struct hid_device *hdev)
 	tmff2->allow_scheduling = 0;
 	cancel_delayed_work_sync(&tmff2->work);
 
-	dev = &tmff2->hdev->dev;
-	if (tmff2->params & PARAM_FRICTION_LEVEL)
-		device_remove_file(dev, &dev_attr_friction_level);
-
-	if (tmff2->params & PARAM_DAMPER_LEVEL)
-		device_remove_file(dev, &dev_attr_damper_level);
-
-	if (tmff2->params & PARAM_SPRING_LEVEL)
-		device_remove_file(dev, &dev_attr_spring_level);
-
-	if (tmff2->params & PARAM_RANGE)
-		device_remove_file(dev, &dev_attr_range);
-
-	if (tmff2->params & PARAM_ALT_MODE)
-		device_remove_file(dev, &dev_attr_alternate_modes);
-
-	if (tmff2->params & PARAM_GAIN)
-		device_remove_file(dev, &dev_attr_gain);
+	tmff2_remove_files(tmff2);
 
 	hid_hw_stop(hdev);
 	tmff2->wheel_destroy(tmff2->data);
