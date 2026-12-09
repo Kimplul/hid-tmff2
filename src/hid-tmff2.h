@@ -135,6 +135,13 @@ struct t300rs_device_entry {
 	int mode;
 	int attachment;
 	u8 buffer_length;
+
+	/*
+	 * serializes building packets in send_buffer and copying them into
+	 * ff_field; taken in atomic context (input core calls set_gain and
+	 * set_autocenter with the event lock held)
+	 */
+	spinlock_t send_lock;
 	u8 *send_buffer;
 };
 
