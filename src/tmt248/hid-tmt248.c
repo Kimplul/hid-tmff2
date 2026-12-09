@@ -194,18 +194,23 @@ static int t248_set_range(void *data, uint16_t value)
 
 static int t248_send_open(struct t300rs_device_entry *t248)
 {
-	int r1, r2;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&t248->send_lock, flags);
 	t248->send_buffer[0] = 0x01;
 	t248->send_buffer[1] = 0x04;
-	if ((r1 = t300rs_send_int(t248)))
-		return r1;
+	ret = t300rs_send_int(t248);
+	if (ret)
+		goto out;
 
 	t248->send_buffer[0] = 0x01;
 	t248->send_buffer[1] = 0x05;
-	if ((r2 = t300rs_send_int(t248)))
-		return r2;
+	ret = t300rs_send_int(t248);
 
-	return 0;
+out:
+	spin_unlock_irqrestore(&t248->send_lock, flags);
+	return ret;
 }
 
 static int t248_open(void *data, int open_mode)
@@ -223,18 +228,23 @@ static int t248_open(void *data, int open_mode)
 
 static int t248_send_close(struct t300rs_device_entry *t248)
 {
-	int r1, r2;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&t248->send_lock, flags);
 	t248->send_buffer[0] = 0x01;
 	t248->send_buffer[1] = 0x05;
-	if ((r1 = t300rs_send_int(t248)))
-		return r1;
+	ret = t300rs_send_int(t248);
+	if (ret)
+		goto out;
 
 	t248->send_buffer[0] = 0x01;
 	t248->send_buffer[1] = 0x00;
-	if ((r2 = t300rs_send_int(t248)))
-		return r2;
+	ret = t300rs_send_int(t248);
 
-	return 0;
+out:
+	spin_unlock_irqrestore(&t248->send_lock, flags);
+	return ret;
 }
 
 static int t248_close(void *data, int open_mode)
@@ -267,6 +277,7 @@ static int t248_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
 	t248->hdev = tmff2->hdev;
 	t248->input_dev = tmff2->input_dev;
 	t248->usbdev = to_usb_device(tmff2->hdev->dev.parent->parent);
+	spin_lock_init(&t248->send_lock);
 	t248->buffer_length = T248_BUFFER_LENGTH;
 
 	t248->send_buffer = kzalloc(t248->buffer_length, GFP_KERNEL);

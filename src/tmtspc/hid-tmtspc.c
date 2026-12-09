@@ -183,18 +183,23 @@ static int tspc_set_range(void *data, uint16_t value)
 
 static int tspc_send_open(struct t300rs_device_entry *tspc)
 {
-	int r1, r2;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&tspc->send_lock, flags);
 	tspc->send_buffer[0] = 0x01;
 	tspc->send_buffer[1] = 0x04;
-	if ((r1 = t300rs_send_int(tspc)))
-		return r1;
+	ret = t300rs_send_int(tspc);
+	if (ret)
+		goto out;
 
 	tspc->send_buffer[0] = 0x01;
 	tspc->send_buffer[1] = 0x05;
-	if ((r2 = t300rs_send_int(tspc)))
-		return r2;
+	ret = t300rs_send_int(tspc);
 
-	return 0;
+out:
+	spin_unlock_irqrestore(&tspc->send_lock, flags);
+	return ret;
 }
 
 static int tspc_open(void *data, int open_mode)
@@ -212,18 +217,23 @@ static int tspc_open(void *data, int open_mode)
 
 static int tspc_send_close(struct t300rs_device_entry *tspc)
 {
-	int r1, r2;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&tspc->send_lock, flags);
 	tspc->send_buffer[0] = 0x01;
 	tspc->send_buffer[1] = 0x05;
-	if ((r1 = t300rs_send_int(tspc)))
-		return r1;
+	ret = t300rs_send_int(tspc);
+	if (ret)
+		goto out;
 
 	tspc->send_buffer[0] = 0x01;
 	tspc->send_buffer[1] = 0x00;
-	if ((r2 = t300rs_send_int(tspc)))
-		return r2;
+	ret = t300rs_send_int(tspc);
 
-	return 0;
+out:
+	spin_unlock_irqrestore(&tspc->send_lock, flags);
+	return ret;
 }
 
 static int tspc_close(void *data, int open_mode)
@@ -256,6 +266,7 @@ static int tspc_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
 	tspc->hdev = tmff2->hdev;
 	tspc->input_dev = tmff2->input_dev;
 	tspc->usbdev = to_usb_device(tmff2->hdev->dev.parent->parent);
+	spin_lock_init(&tspc->send_lock);
 	tspc->buffer_length = TMTSPC_BUFFER_LENGTH;
 
 	tspc->send_buffer = kzalloc(tspc->buffer_length, GFP_KERNEL);

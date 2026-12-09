@@ -469,6 +469,9 @@ static void t300rs_calculate_ramp_parameters(uint16_t *out_slope,
 int t300rs_send_buf(struct t300rs_device_entry *t300rs, u8 *send_buffer, size_t len)
 {
 	int i;
+
+	lockdep_assert_held(&t300rs->send_lock);
+
 	/* check that send_buffer fits into our report */
 	if (len > t300rs->buffer_length)
 		return -EINVAL;
@@ -487,6 +490,8 @@ int t300rs_send_buf(struct t300rs_device_entry *t300rs, u8 *send_buffer, size_t 
 
 int t300rs_send_int(struct t300rs_device_entry *t300rs)
 {
+	lockdep_assert_held(&t300rs->send_lock);
+
 	t300rs_send_buf(t300rs, t300rs->send_buffer, t300rs->buffer_length);
 	memset(t300rs->send_buffer, 0, t300rs->buffer_length);
 
@@ -509,8 +514,10 @@ int t300rs_play_effect(void *data, const struct tmff2_effect_state *state)
 		uint16_t count;
 	} *play_packet = (struct t300rs_packet_play *)t300rs->send_buffer;
 
+	unsigned long flags;
 	int ret;
 
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 
 	t300rs_fill_header(&play_packet->header, state->effect.id, 0x89);
 	play_packet->code = 0x41;
@@ -521,6 +528,7 @@ int t300rs_play_effect(void *data, const struct tmff2_effect_state *state)
 		play_packet->count = cpu_to_le16(state->count);
 
 	ret = t300rs_send_int(t300rs);
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
 	if (ret)
 		hid_err(t300rs->hdev, "failed starting effect play\n");
 
@@ -535,12 +543,14 @@ int t300rs_stop_effect(void *data, const struct tmff2_effect_state *state)
 		uint8_t value;
 	} *stop_packet = (struct t300rs_packet_stop *)t300rs->send_buffer;
 
+	unsigned long flags;
 	int ret;
 
-
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 	t300rs_fill_header(&stop_packet->header, state->effect.id, 0x89);
 
 	ret = t300rs_send_int(t300rs);
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
 	if (ret)
 		hid_err(t300rs->hdev, "failed stopping effect play\n");
 
@@ -1031,45 +1041,73 @@ static int t300rs_upload_periodic(struct t300rs_device_entry *t300rs,
 int t300rs_update_effect(void *data, const struct tmff2_effect_state *state)
 {
 	struct t300rs_device_entry *t300rs = data;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 	switch (state->effect.type) {
 		case FF_CONSTANT:
-			return t300rs_update_constant(t300rs, state);
+			ret = t300rs_update_constant(t300rs, state);
+			break;
 		case FF_RAMP:
-			return t300rs_update_ramp(t300rs, state);
+			ret = t300rs_update_ramp(t300rs, state);
+			break;
 		case FF_SPRING:
 		case FF_DAMPER:
 		case FF_FRICTION:
 		case FF_INERTIA:
-			return t300rs_update_condition(t300rs, state);
+			ret = t300rs_update_condition(t300rs, state);
+			break;
 		case FF_PERIODIC:
-			return t300rs_update_periodic(t300rs, state);
+			ret = t300rs_update_periodic(t300rs, state);
+			break;
 		default:
-			hid_err(t300rs->hdev, "invalid effect type: %x",
-					state->effect.type);
-			return -1;
+			ret = -1;
+			break;
 	}
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
+
+	if (ret == -1)
+		hid_err(t300rs->hdev, "invalid effect type: %x",
+				state->effect.type);
+
+	return ret;
 }
 
 int t300rs_upload_effect(void *data, const struct tmff2_effect_state *state)
 {
 	struct t300rs_device_entry *t300rs = data;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 	switch (state->effect.type) {
 		case FF_CONSTANT:
-			return t300rs_upload_constant(t300rs, state);
+			ret = t300rs_upload_constant(t300rs, state);
+			break;
 		case FF_RAMP:
-			return t300rs_upload_ramp(t300rs, state);
+			ret = t300rs_upload_ramp(t300rs, state);
+			break;
 		case FF_SPRING:
 		case FF_DAMPER:
 		case FF_FRICTION:
 		case FF_INERTIA:
-			return t300rs_upload_condition(t300rs, state);
+			ret = t300rs_upload_condition(t300rs, state);
+			break;
 		case FF_PERIODIC:
-			return t300rs_upload_periodic(t300rs, state);
+			ret = t300rs_upload_periodic(t300rs, state);
+			break;
 		default:
-			hid_err(t300rs->hdev, "invalid effect type: %x",
-					state->effect.type);
-			return -1;
+			ret = -1;
+			break;
 	}
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
+
+	if (ret == -1)
+		hid_err(t300rs->hdev, "invalid effect type: %x",
+				state->effect.type);
+
+	return ret;
 }
 
 static int t300rs_switch_mode(void *data, uint16_t mode)
@@ -1181,21 +1219,22 @@ int t300rs_set_autocenter(void *data, uint16_t value)
 		struct t300rs_setup_header header;
 		uint16_t value;
 	} *autocenter_packet;
+	unsigned long flags;
 	int ret;
 
 	if (!t300rs)
 		return -ENODEV;
 
-	/* TODO: this should probably also use a separately allocated buffer?
-	 * someone might change autocentering while we're updating the buffer
-	 * which would cause corruption */
 	autocenter_packet = (struct t300rs_packet_autocenter *)t300rs->send_buffer;
+
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 
 	autocenter_packet->header.cmd = 0x08;
 	autocenter_packet->header.code = 0x04;
 	autocenter_packet->value = cpu_to_le16(0x01);
 
 	if ((ret = t300rs_send_int(t300rs))) {
+		spin_unlock_irqrestore(&t300rs->send_lock, flags);
 		hid_err(t300rs->hdev, "failed setting autocenter");
 		return ret;
 	}
@@ -1205,7 +1244,9 @@ int t300rs_set_autocenter(void *data, uint16_t value)
 
 	autocenter_packet->value = cpu_to_le16(value);
 
-	if ((ret = t300rs_send_int(t300rs)))
+	ret = t300rs_send_int(t300rs);
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
+	if (ret)
 		hid_err(t300rs->hdev, "failed setting autocenter");
 
 	return ret;
@@ -1217,16 +1258,21 @@ int t300rs_set_gain(void *data, uint16_t gain)
 	struct __packed t300rs_packet_gain {
 		struct t300rs_setup_header header;
 	} *gain_packet;
+	unsigned long flags;
 	int ret;
 
 	if (!t300rs)
 		return -ENODEV;
 
 	gain_packet = (struct t300rs_packet_gain *)t300rs->send_buffer;
+
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 	gain_packet->header.cmd = 0x02;
 	gain_packet->header.code = (gain >> 8) & 0xff;
 
-	if ((ret = t300rs_send_int(t300rs)))
+	ret = t300rs_send_int(t300rs);
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
+	if (ret)
 		hid_err(t300rs->hdev, "failed setting gain: %i\n", ret);
 
 	return ret;
@@ -1235,12 +1281,16 @@ int t300rs_set_gain(void *data, uint16_t gain)
 int t300rs_set_range(void *data, uint16_t value)
 {
 	struct t300rs_device_entry *t300rs = data;
-	/* it's important that we don't use t300rs->send_buffer, as range can be
-	 * set from outside of the FFB environment, and we don't want to
-	 * accidentally overwrite any data. */
-	u8 *send_buffer = kzalloc(t300rs->buffer_length, GFP_KERNEL);
+	struct __packed t300rs_packet_range {
+		struct t300rs_setup_header header;
+		uint16_t value;
+	} *range_packet;
+	unsigned long flags;
 	uint16_t scaled_value;
 	int ret;
+
+	if (!t300rs)
+		return -ENODEV;
 
 	if (value < 40) {
 		hid_info(t300rs->hdev, "value %i too small, clamping to 40\n", value);
@@ -1252,26 +1302,24 @@ int t300rs_set_range(void *data, uint16_t value)
 		value = 1080;
 	}
 
-	if (!send_buffer) {
-		ret = -EINVAL;
-		hid_err(t300rs->hdev, "could not allocate send_buffer\n");
-		goto err;
+	scaled_value = value * 0x3c;
+	range_packet = (struct t300rs_packet_range *)t300rs->send_buffer;
+
+	spin_lock_irqsave(&t300rs->send_lock, flags);
+	range_packet->header.cmd = 0x08;
+	range_packet->header.code = 0x11;
+	range_packet->value = cpu_to_le16(scaled_value);
+
+	ret = t300rs_send_int(t300rs);
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
+	if (ret) {
+		hid_warn(t300rs->hdev, "failed setting range\n");
+		return ret;
 	}
 
-	scaled_value = value * 0x3c;
-	send_buffer[0] = 0x08;
-	send_buffer[1] = 0x11;
-	send_buffer[2] = scaled_value & 0xff;
-	send_buffer[3] = scaled_value >> 8;
-
-	if ((ret = t300rs_send_buf(t300rs, send_buffer, t300rs->buffer_length)))
-		hid_warn(t300rs->hdev, "failed setting range\n");
-
-	/* since everythin went OK, update the current range */
+	/* since everything went OK, update the current range */
 	range = value;
-err:
-	kfree(send_buffer);
-	return ret;
+	return 0;
 }
 
 static int t300rs_send_open(struct t300rs_device_entry *t300rs)
@@ -1279,12 +1327,18 @@ static int t300rs_send_open(struct t300rs_device_entry *t300rs)
 	struct __packed t300rs_packet_open {
 		struct t300rs_setup_header header;
 	} *open_packet;
+	unsigned long flags;
+	int ret;
 
 	open_packet = (struct t300rs_packet_open *)t300rs->send_buffer;
+
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 	open_packet->header.cmd = 0x01;
 	open_packet->header.code = 0x05;
 
-	return t300rs_send_int(t300rs);
+	ret = t300rs_send_int(t300rs);
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
+	return ret;
 }
 
 static int t300rs_send_close(struct t300rs_device_entry *t300rs)
@@ -1292,11 +1346,17 @@ static int t300rs_send_close(struct t300rs_device_entry *t300rs)
 	struct __packed t300rs_packet_open {
 		struct t300rs_setup_header header;
 	} *open_packet;
+	unsigned long flags;
+	int ret;
 
 	open_packet = (struct t300rs_packet_open *)t300rs->send_buffer;
+
+	spin_lock_irqsave(&t300rs->send_lock, flags);
 	open_packet->header.cmd = 0x01;
 
-	return t300rs_send_int(t300rs);
+	ret = t300rs_send_int(t300rs);
+	spin_unlock_irqrestore(&t300rs->send_lock, flags);
+	return ret;
 }
 
 int t300rs_open(void *data, int open_mode)
@@ -1398,7 +1458,7 @@ static int t300rs_get_attachment(struct t300rs_device_entry *t300rs)
 				uint8_t model;
 			} b;
 		};
-	} *response = kzalloc(GFP_KERNEL, sizeof(struct t300rs_attachment_response));
+	} *response = kzalloc(sizeof(*response), GFP_KERNEL);
 	struct usb_ctrlrequest t300rs_attachment_rq = {
 		.bRequestType = 0xc1,
 		.bRequest = 73,
@@ -1408,7 +1468,7 @@ static int t300rs_get_attachment(struct t300rs_device_entry *t300rs)
 	};
 	int ret, attachment;
 	if (!response)
-		return -ENODEV;
+		return -ENOMEM;
 
 	ret = usb_control_msg(t300rs->usbdev,
 			usb_rcvctrlpipe(t300rs->usbdev, 0),
@@ -1460,6 +1520,7 @@ static int t300rs_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
 	t300rs->hdev = tmff2->hdev;
 	t300rs->input_dev = tmff2->input_dev;
 	t300rs->usbdev = to_usb_device(tmff2->hdev->dev.parent->parent);
+	spin_lock_init(&t300rs->send_lock);
 
 	if(t300rs->hdev->product == TMT300RS_PS4_NORM_ID)
 		t300rs->buffer_length = T300RS_PS4_BUFFER_LENGTH;
