@@ -53,32 +53,22 @@ static u16 tmff2_scale_gain(u16 value)
 	return DIV_ROUND_CLOSEST((u32)value * gain, GAIN_MAX);
 }
 
-static spinlock_t lock;
-
 static struct tmff2_device_entry *tmff2_from_hdev(struct hid_device *hdev)
 {
-	unsigned long lock_flags = 0;
 	struct tmff2_device_entry *tmff2;
-	spin_lock_irqsave(&lock, lock_flags);
 
 	if (!(tmff2 = hid_get_drvdata(hdev)))
 		dev_err(&hdev->dev, "hdev private data not found\n");
-
-	spin_unlock_irqrestore(&lock, lock_flags);
 
 	return tmff2;
 }
 
 static struct tmff2_device_entry *tmff2_from_input(struct input_dev *input_dev)
 {
-	unsigned long lock_flags = 0;
 	struct hid_device *hdev;
-	spin_lock_irqsave(&lock, lock_flags);
 
 	if (!(hdev = input_get_drvdata(input_dev)))
 		dev_err(&input_dev->dev, "input_dev private data not found\n");
-
-	spin_unlock_irqrestore(&lock, lock_flags);
 
 	return tmff2_from_hdev(hdev);
 }
@@ -591,12 +581,34 @@ gain_err:
 	return ret;
 }
 
+static void tmff2_remove_files(struct tmff2_device_entry *tmff2)
+{
+	struct device *dev = &tmff2->hdev->dev;
+
+	if (tmff2->params & PARAM_FRICTION_LEVEL)
+		device_remove_file(dev, &dev_attr_friction_level);
+
+	if (tmff2->params & PARAM_DAMPER_LEVEL)
+		device_remove_file(dev, &dev_attr_damper_level);
+
+	if (tmff2->params & PARAM_SPRING_LEVEL)
+		device_remove_file(dev, &dev_attr_spring_level);
+
+	if (tmff2->params & PARAM_RANGE)
+		device_remove_file(dev, &dev_attr_range);
+
+	if (tmff2->params & PARAM_ALT_MODE)
+		device_remove_file(dev, &dev_attr_alternate_modes);
+
+	if (tmff2->params & PARAM_GAIN)
+		device_remove_file(dev, &dev_attr_gain);
+}
+
 static int tmff2_wheel_init(struct tmff2_device_entry *tmff2)
 {
 	int ret, i;
 	struct ff_device *ff;
 
-	spin_lock_init(&lock);
 	spin_lock_init(&tmff2->lock);
 	INIT_DELAYED_WORK(&tmff2->work, tmff2_work_handler);
 
@@ -732,16 +744,26 @@ static int tmff2_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		goto hid_err;
 	}
 
-	tmff2->input_dev = list_entry(hdev->inputs.next, struct hid_input, list)->input;
-
-	if ((ret = tmff2_wheel_init(tmff2))) {
-		hid_err(hdev, "init failed\n");
+	/*
+	 * tmff2_input_configured() has set up force feedback while
+	 * hid_hw_start() connected the input device. Without an input device
+	 * there is nothing to drive.
+	 */
+	if (!(hdev->claimed & HID_CLAIMED_INPUT) || !tmff2->input_dev) {
+		hid_err(hdev, "no input device\n");
+		ret = -ENODEV;
 		goto init_err;
 	}
 
 	return 0;
 
 init_err:
+	if (tmff2->input_dev) {
+		tmff2->allow_scheduling = 0;
+		cancel_delayed_work_sync(&tmff2->work);
+		tmff2_remove_files(tmff2);
+		kfree(tmff2->states);
+	}
 	hid_hw_stop(hdev);
 hid_err:
 	tmff2->wheel_destroy(tmff2->data);
@@ -773,7 +795,6 @@ static const __u8 *tmff2_report_fixup(struct hid_device *hdev, __u8 *rdesc,
 static void tmff2_remove(struct hid_device *hdev)
 {
 	struct tmff2_device_entry *tmff2 = tmff2_from_hdev(hdev);
-	struct device *dev;
 
 	if (!tmff2)
 		return;
@@ -781,24 +802,7 @@ static void tmff2_remove(struct hid_device *hdev)
 	tmff2->allow_scheduling = 0;
 	cancel_delayed_work_sync(&tmff2->work);
 
-	dev = &tmff2->hdev->dev;
-	if (tmff2->params & PARAM_FRICTION_LEVEL)
-		device_remove_file(dev, &dev_attr_friction_level);
-
-	if (tmff2->params & PARAM_DAMPER_LEVEL)
-		device_remove_file(dev, &dev_attr_damper_level);
-
-	if (tmff2->params & PARAM_SPRING_LEVEL)
-		device_remove_file(dev, &dev_attr_spring_level);
-
-	if (tmff2->params & PARAM_RANGE)
-		device_remove_file(dev, &dev_attr_range);
-
-	if (tmff2->params & PARAM_ALT_MODE)
-		device_remove_file(dev, &dev_attr_alternate_modes);
-
-	if (tmff2->params & PARAM_GAIN)
-		device_remove_file(dev, &dev_attr_gain);
+	tmff2_remove_files(tmff2);
 
 	hid_hw_stop(hdev);
 	tmff2->wheel_destroy(tmff2->data);
@@ -810,9 +814,11 @@ static void tmff2_remove(struct hid_device *hdev)
 static int tmff2_input_configured(struct hid_device *hdev,
 				  struct hid_input *hidinput)
 {
+	struct tmff2_device_entry *tmff2 = hid_get_drvdata(hdev);
 	struct input_dev *input = hidinput->input;
-	int axis;
+	int axis, ret;
 
+	/* only the input with the axes is the wheel */
 	if (!input->absinfo)
 		return 0;
 
@@ -822,6 +828,25 @@ static int tmff2_input_configured(struct hid_device *hdev,
 
 		input_abs_set_fuzz(input, axis, 0);
 		input_abs_set_flat(input, axis, 0);
+	}
+
+	if (!tmff2 || tmff2->input_dev)
+		return 0;
+
+	/*
+	 * Set up force feedback and the open/close callbacks here, before
+	 * hid-input registers the input device. Once it is registered, user
+	 * space can open it at any time. An opener that comes before our
+	 * callbacks are set would get the plain hid-input open, the wheel
+	 * never receives the open command and force feedback stays off until
+	 * all users have closed the device.
+	 */
+	tmff2->input_dev = input;
+	ret = tmff2_wheel_init(tmff2);
+	if (ret) {
+		hid_err(hdev, "init failed\n");
+		tmff2->input_dev = NULL;
+		return ret;
 	}
 
 	return 0;
