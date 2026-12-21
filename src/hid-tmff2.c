@@ -4,6 +4,7 @@
 #include <linux/hid.h>
 #include <linux/version.h>
 #include "hid-tmff2.h"
+#include "hid-tmff2-compat.h"
 
 
 int open_mode = 1;
@@ -687,6 +688,11 @@ static int tmff2_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	if (!tmff2) {
 		ret = -ENOMEM;
 		goto oom_err;
+	}
+
+	if (!hid_is_usb(hdev)) {
+		ret = -ENODEV;
+		goto wheel_err;
 	}
 
 	tmff2->hdev = hdev;
