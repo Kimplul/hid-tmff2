@@ -698,34 +698,23 @@ static int tmff2_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	tmff2->hdev = hdev;
 	hid_set_drvdata(tmff2->hdev, tmff2);
 
-	switch (tmff2->hdev->product) {
-		case TMT300RS_PS3_NORM_ID:
-		case TMT300RS_PS3_ADV_ID:
-		case TMT300RS_PS4_NORM_ID:
-			if ((ret = t300rs_populate_api(tmff2)))
-				goto wheel_err;
-			break;
+	 /*
+	 * <  0 means unrecoverable error
+	 * >  0 means probe couldn't match the given device
+	 * == 0 means succesful probe
+	 */
+	if ((ret = t300rs_probe(tmff2)) < 0)
+		goto wheel_err;
 
-		case TMT248_PC_ID:
-			if ((ret = t248_populate_api(tmff2)))
-				goto wheel_err;
-			break;
+	/* if we get support for other families besides T300, add something like
+	 *
+	 * if (ret > 0 && (ret = t500_probe(tmff2)) < 0)
+	 *	goto wheel_err;
+	 */
 
-		case TX_ACTIVE:
-			if ((ret = tx_populate_api(tmff2)))
-				goto wheel_err;
-			break;
-		case TSXW_ACTIVE:
-			if ((ret = tsxw_populate_api(tmff2)))
-				goto wheel_err;
-			break;
-			case TMTS_PC_RACER_ID:
-			if ((ret = tspc_populate_api(tmff2)))
-				goto wheel_err;
-			break;
-		default:
-			ret = -ENODEV;
-			goto wheel_err;
+	if (ret > 0) {
+		ret = -ENODEV;
+		goto wheel_err;
 	}
 
 	if ((ret = hid_parse(tmff2->hdev))) {
@@ -771,7 +760,7 @@ static const __u8 *tmff2_report_fixup(struct hid_device *hdev, __u8 *rdesc,
 		return rdesc;
 
 	if (tmff2->wheel_fixup)
-		return tmff2->wheel_fixup(hdev, rdesc, rsize);
+		return tmff2->wheel_fixup(tmff2->data, rdesc, rsize);
 
 	return rdesc;
 }
@@ -834,19 +823,17 @@ static int tmff2_input_configured(struct hid_device *hdev,
 }
 
 static const struct hid_device_id tmff2_devices[] = {
-	/* t300rs and variations */
-	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, TMT300RS_PS3_NORM_ID)},
-	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, TMT300RS_PS3_ADV_ID)},
-	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, TMT300RS_PS4_NORM_ID)},
-	/* t248 PC*/
-	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, TMT248_PC_ID)},
-	/* tx */
-	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, TX_ACTIVE)},
-	/* TS-PC RACER */
-	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, TMTS_PC_RACER_ID)},
-	/* tsxw */
-	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, TSXW_ACTIVE)},
-
+	/* magic constant due to Thrustmaster re-using IDs a bit willy-nilly, so
+	 * giving any one a name is bound to be inaccurate. See the wheel
+	 * variant list in hid-tmt300rs.c for how each ID is to be interpreted.
+	 */
+	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, 0xb669)},
+	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, 0xb66d)},
+	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, 0xb66e)},
+	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, 0xb66f)},
+	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, 0xb689)},
+	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, 0xb692)},
+	{HID_USB_DEVICE(USB_VENDOR_ID_THRUSTMASTER, 0xb696)},
 	{}
 };
 MODULE_DEVICE_TABLE(hid, tmff2_devices);

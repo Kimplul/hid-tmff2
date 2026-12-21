@@ -92,63 +92,13 @@ struct tmff2_device_entry {
 	ssize_t (*alt_mode_show)(void *data, char *buf);
 	ssize_t (*alt_mode_store)(void *data, const char *buf, size_t count);
 	int (*set_autocenter)(void *data, uint16_t autocenter);
-	__u8 *(*wheel_fixup)(struct hid_device *hdev, __u8 *rdesc, unsigned int *rsize);
+	__u8 *(*wheel_fixup)(void *data, __u8 *rdesc, unsigned int *rsize);
 
 	/* void pointers are dangerous, I know, but in this case likely the
 	 * best option... */
 };
 
 /* external */
-int t300rs_populate_api(struct tmff2_device_entry *tmff2);
-int t248_populate_api(struct tmff2_device_entry *tmff2);
-int tx_populate_api(struct tmff2_device_entry *tmff2);
-int tsxw_populate_api(struct tmff2_device_entry *tmff2);
-int tspc_populate_api(struct tmff2_device_entry *tmff2);
-
-#define TMT300RS_PS3_NORM_ID	0xb66e
-#define TMT300RS_PS3_ADV_ID	0xb66f
-#define TMT300RS_PS4_NORM_ID	0xb66d
-
-#define TMT248_PC_ID		0xb696
-
-#define TX_ACTIVE               0xb669
-
-#define TSXW_ACTIVE		0xb692
-
-#define TMTS_PC_RACER_ID	0xb689
-
-/* APIs to different wheel families */
-/* T248 and TX at least uses the T300RS api, not sure if there are other wheels
- * but that's why these functions are given global linkage */
-
-struct t300rs_device_entry {
-	struct hid_device *hdev;
-	struct input_dev *input_dev;
-	struct hid_report *report;
-	struct hid_field *ff_field;
-	struct usb_device *usbdev;
-
-	int (*open)(struct input_dev *dev);
-	void (*close)(struct input_dev *dev);
-
-	int mode;
-	int attachment;
-	u8 buffer_length;
-	u8 *send_buffer;
-};
-
-int t300rs_play_effect(void *, const struct tmff2_effect_state *);
-int t300rs_upload_effect(void *, const struct tmff2_effect_state *);
-int t300rs_update_effect(void *, const struct tmff2_effect_state *);
-int t300rs_stop_effect(void *, const struct tmff2_effect_state *);
-
-int t300rs_open(void *, int);
-int t300rs_close(void *, int);
-int t300rs_set_gain(void *, uint16_t);
-int t300rs_set_range(void *, uint16_t);
-int t300rs_set_autocenter(void *, uint16_t);
-
-int t300rs_send_buf(struct t300rs_device_entry *t300rs, u8 *send_buffer, size_t len);
-int t300rs_send_int(struct t300rs_device_entry *t300rs);
+int t300rs_probe(struct tmff2_device_entry *tmff2);
 
 #endif

@@ -1,14 +1,53 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <linux/usb.h>
 #include <linux/hid.h>
-#include "../hid-tmff2.h"
+#include "hid-tmff2.h"
+
+/* common implementation for wheels using the T300 USB FFB API.
+ * No clue if the T300 is the actual originator of the API, it's just the wheel
+ * I happened to write this driver for and later it turned out that other wheels
+ * use it as well. The other known wheel 'families' seem to be {T150, TX} and
+ * the {T500}.
+ */
+
+struct t300rs_wheel_variant {
+	const char *name;
+	int usb_pid;
+
+	/* -1 if unknown/not applicable */
+	int usb_bcd;
+
+	/* minimum supported driver version, -1 if unknown */
+	int min_drv;
+
+	unsigned range_min;
+	unsigned range_max;
+
+	char *rdesc;
+	size_t rdesc_size;
+};
+
+struct t300rs_device_entry {
+	struct hid_device *hdev;
+	struct input_dev *input_dev;
+	struct hid_report *report;
+	struct hid_field *ff_field;
+	struct usb_device *usbdev;
+
+	struct t300rs_wheel_variant variant;
+
+	int (*open)(struct input_dev *dev);
+	void (*close)(struct input_dev *dev);
+
+	u8 buffer_length;
+	u8 *send_buffer;
+};
+
+static struct t300rs_wheel_variant t300rs_variants[];
+static size_t t300rs_variants_len;
 
 #define T300RS_MAX_EFFECTS 16
-#define T300RS_NORM_BUFFER_LENGTH 63
-#define T300RS_PS4_BUFFER_LENGTH 31
-
-#define T300RS_DEFAULT_ATTACHMENT 0x06
-#define T300RS_F1_ATTACHMENT 0x03
+#define T300RS_BUFFER_LENGTH 63
 
 static const unsigned long t300rs_params =
 	PARAM_SPRING_LEVEL
@@ -16,7 +55,6 @@ static const unsigned long t300rs_params =
 	| PARAM_FRICTION_LEVEL
 	| PARAM_GAIN
 	| PARAM_RANGE
-	| PARAM_ALT_MODE
 	;
 
 static const signed short t300rs_effects[] = {
@@ -77,257 +115,6 @@ struct usb_ctrlrequest t300rs_fw_request = {
 	.wValue = 0,
 	.wIndex = 0,
 	.wLength = 8
-};
-
-struct t300rs_data {
-	unsigned long quirks;
-	void *device_props;
-};
-
-static u8 t300rs_rdesc_nrm_fixed[] = {
-	0x05, 0x01, /* Usage page (Generic Desktop) */
-	0x09, 0x04, /* Usage (Joystick) */
-	0xa1, 0x01, /* Collection (Application) */
-	0x09, 0x01, /* Usage (Pointer) */
-	0xa1, 0x00, /* Collection (Physical) */
-	0x85, 0x07, /* Report ID (7) */
-	0x09, 0x30, /* Usage (X) */
-	0x15, 0x00, /* Logical minimum (0) */
-	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
-	0x35, 0x00, /* Physical minimum (0) */
-	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
-	0x75, 0x10, /* Report size (16) */
-	0x95, 0x01, /* Report count (1) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x35, /* Usage (Rz) (Brake) */
-	0x26, 0xff, 0x03, /* Logical maximum (1023) */
-	0x46, 0xff, 0x03, /* Physical maximum (1023) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x32, /* Usage (Z) (Gas) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x31, /* Usage (Y) (Clutch) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
-	0x05, 0x09, /* Usage page (Button) */
-	0x19, 0x01, /* Usage minimum (1) */
-	0x29, 0x0d, /* Usage maximum (13) */
-	0x25, 0x01, /* Logical maximum (1) */
-	0x45, 0x01, /* Physical maximum (1) */
-	0x75, 0x01, /* Report size (1) */
-	0x95, 0x0d, /* Report count (13) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x75, 0x0b, /* Report size (13) */
-	0x95, 0x01, /* Report count (1) */
-	0x81, 0x03, /* Usage (Variable, Absolute, Constant) */
-	0x05, 0x01, /* Usage page (Generic Desktop) */
-	0x09, 0x39, /* Usage (Hat Switch) */
-	0x25, 0x07, /* Logical maximum (7) */
-	0x46, 0x3b, 0x01, /* Physical maximum (315) */
-	0x55, 0x00, /* Unit exponent (0) */
-	0x65, 0x14, /* Unit (Eng Rot, Angular Pos) */
-	0x75, 0x04, /* Report size (4) */
-	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
-	0x65, 0x00, /* Unit (None) */
-	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
-	0x85, 0x60, /* Report ID (96), prev 10 */
-	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
-	0x09, 0x60, /* Usage (96), prev 10 */
-	0x75, 0x08, /* Report size (8) */
-	0x95, 0x3f, /* Report count (63) */
-	0x26, 0xff, 0x7f, /* Logical maximum (32767) */
-	0x15, 0x00, /* Logical minimum (0) */
-	0x46, 0xff, 0x7f, /* Physical maximum (32767) */
-	0x36, 0x00, 0x80, /* Physical minimum (-32768) */
-	0x91, 0x02, /* Output (Variable, Absolute) */
-	0x85, 0x02, /* Report ID (2) */
-	0x09, 0x02, /* Usage (2) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x14, /* Usage (20) */
-	0x85, 0x14, /* Report ID (20) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0xc0, /* End collection */
-	0xc0, /* End collection */
-};
-
-static u8 t300rs_rdesc_adv_fixed[] = {
-	0x05, 0x01, /* Usage page (Generic Desktop) */
-	0x09, 0x04, /* Usage (Joystick) */
-	0xa1, 0x01, /* Collection (Application) */
-	0x09, 0x01, /* Usage (Pointer) */
-	0xa1, 0x00, /* Collection (Physical) */
-	0x85, 0x07, /* Report ID (7) */
-	0x09, 0x30, /* Usage (X) */
-	0x15, 0x00, /* Logical minimum (0) */
-	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
-	0x35, 0x00, /* Physical minimum (0) */
-	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
-	0x75, 0x10, /* Report size (16) */
-	0x95, 0x01, /* Report count (1) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x31, /* Usage (Y) */
-	0x26, 0xff, 0x03, /* Logical maximum (1023) */
-	0x46, 0xff, 0x03, /* Physical maximum (1023) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x35, /* Usage (Rz) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x36, /* Usage (Slider) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x81, 0x03, /* Input (Variable, Absolute, Constant) ? */
-	0x05, 0x09, /* Usage page (Button) */
-	0x19, 0x01, /* Usage minimum (1) */
-	0x29, 0x19, /* Usage maximum (25) */
-	0x25, 0x01, /* Logical maximum (1) */
-	0x45, 0x01, /* Physical maximum (1) */
-	0x75, 0x01, /* Report size (1) */
-	0x95, 0x19, /* Report count (25) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x75, 0x03, /* Report size (3) */
-	0x95, 0x01, /* Report count (1) */
-	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
-	0x05, 0x01, /* Usage page (Generic Desktop) */
-	0x09, 0x39, /* Usage (Hat Switch) */
-	0x25, 0x07, /* Logical maximum (7) */
-	0x46, 0x3b, 0x01, /* Physical maximum (315) */
-	0x55, 0x00, /* Unit exponent (0) */
-	0x65, 0x14, /* Unit (Eng Rot, Angular Pos) */
-	0x75, 0x04, /* Report size (4) */
-	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
-	0x65, 0x00, /* Unit (None) */
-	0x85, 0x60, /* Report ID (96), prev 10 */
-	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
-	0x09, 0x60, /* Usage (96), prev 10 (why?) */
-	0x75, 0x08, /* Report size (8) */
-	0x95, 0x3f, /* Report count (63) */
-	0x26, 0xff, 0x00, /* Logical maximum (255) */
-	0x46, 0xff, 0x00, /* Physical maximum (255) */
-	0x91, 0x02, /* Output (Variable, Absolute) */
-	0x85, 0x02, /* Report ID (2) */
-	0x09, 0x02, /* Usage (Mouse) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x14, /* Usage (20) */
-	0x85, 0x14, /* Report ID (20) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0xc0, /* End collection */
-	0xc0, /* End collection */
-};
-
-static u8 t300rs_rdesc_ps4_fixed[] = {
-	0x05, 0x01, /* Usage page (Generic Desktop) */
-	0x09, 0x05, /* Usage (GamePad) */
-	0xa1, 0x01, /* Collection (Application) */
-	0x85, 0x01, /* Report ID (1) */
-	0x09, 0x00, /* Usage (U) (was X) */
-	0x09, 0x00, /* Usage (U) (was Y) */
-	0x09, 0x00, /* Usage (U) (was Z) */
-	0x09, 0x00, /* Usage (U) (was Rz)*/
-	0x15, 0x00, /* Logical minimum (0) */
-	0x26, 0xff, 0x00, /* Logical maximum (255) */
-	0x75, 0x08, /* Report size (8) */
-	0x95, 0x04, /* Report count (4) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x09, 0x39, /* Usage (Hat Switch) */
-	0x15, 0x00, /* Logical minimum (0) */
-	0x25, 0x07, /* Logical maximum (7)*/
-	0x35, 0x00, /* Physical minimum (0) */
-	0x46, 0x3b, 0x01, /* Physical maximum (315) */
-	0x65, 0x14, /* Unit (Eng Rot, Angular Pos) */
-	0x75, 0x04, /* Report size (4) */
-	0x95, 0x01, /* Report count (1) */
-	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
-	0x65, 0x00, /* Input (None) */
-	0x05, 0x09, /* Usage page (Button) */
-	0x19, 0x01, /* Usage minimum (1) */
-	0x29, 0x0e, /* Usage maximum (14) */
-	0x15, 0x00, /* Logical minimum (0) */
-	0x25, 0x01, /* Logical maximum (1) */
-	0x75, 0x01, /* Report size (1) */
-	0x95, 0x0e, /* Report size (14) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
-	0x09, 0x20, /* Usage (32) */
-	0x75, 0x06, /* Report size (6) */
-	0x95, 0x01, /* Report count (1) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x05, 0x01, /* Usage page (Generic Desktop) */
-	0x09, 0x00, /* Usage (U) (was Rx)*/
-	0x09, 0x00, /* Usage (U) (was Ry) */
-	0x15, 0x00, /* Logical minimum (0) */
-	0x26, 0xff, 0x00, /* Logical maximum (255) */
-	0x75, 0x08, /* Report size (8) */
-	0x95, 0x02, /* Report count (2) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	0x05, 0x01, /* Usage page (Vendor 1) */
-	/* constant zero? */
-	0x09, 0x00, /* Usage (33) */
-	0x95, 0x21, /* Report count (33) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	/* wheel */
-	0x09, 0x30, /* Usage (X) */
-	0x15, 0x00, /* Logical minimum (0) */
-	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
-	0x35, 0x00, /* Physical minimum (0) */
-	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
-	0x75, 0x10, /* Report size (16) */
-	0x95, 0x01, /* Report count (1) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	/* gas */
-	0x09, 0x31, /* Usage (Y) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	/* brake */
-	0x09, 0x32, /* Usage (Z) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	/* clutch */
-	0x09, 0x35, /* Usage (Rz) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	/* stick shifter (check model no) */
-	0x05, 0x09, /* Usage page (Button) */
-	0x19, 0x0f, /* Usage minimum (15) */
-	0x29, 0x17, /* Usage maximum (23) */
-	0x15, 0x00, /* Logical minimum (1) */
-	0x25, 0x01, /* Logical maximum (1) */
-	0x75, 0x01, /* Report size (1) */
-	0x95, 0x08, /* Report count (8) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	/* no clue */
-	0x05, 0x01, /* Usage page (Generic Desktop) */
-	0x09, 0x00, /* Usage (U) */
-	0x75, 0x08, /* Report size (8) */
-	0x95, 0x0c, /* Report count (12) */
-	0x81, 0x02, /* Input (Variable, Absolute) */
-	/* continue unmodified */
-	0x06, 0x00, 0xff, /* Usage page (Vendor defined 1) */
-	0x85, 0x60, /* Report ID (5) (change to 0x60?) */
-	0x09, 0x60, /* Usage (34) (change to 0x60?) */
-	0x95, 0x1f, /* Report count (31) () */
-	0x91, 0x02, /* Output (Variable, Absolute) */
-	0x85, 0x03, /* Report ID (3) */
-	0x0a, 0x21, 0x27, /* ??? */
-	0x95, 0x2f, /* Report count (47) */
-	0xb1, 0x02, /* Feature (Data, Var, Abs) */
-	0xc0, /* End collection */
-
-	/* From here on out no clue */
-	0x06, 0xf0,
-	0xff, 0x09,
-	0x40, 0xa1,
-	0x01, 0x85,
-	0xf0, 0x09,
-	0x47, 0x95,
-	0x3f, 0xb1,
-	0x02, 0x85,
-	0xf1, 0x09,
-	0x48, 0x95,
-	0x3f, 0xb1,
-	0x02, 0x85,
-	0xf2, 0x09,
-	0x49, 0x95,
-	0x0f, 0xb1,
-	0x02, 0x85,
-	0xf3, 0x0a,
-	0x01, 0x47,
-	0x95, 0x07,
-	0xb1, 0x02,
-	0xc0,
 };
 
 static u8 condition_values[] = {
@@ -462,7 +249,8 @@ static void t300rs_calculate_ramp_parameters(uint16_t *out_slope,
 	*out_invert = (start_level < end_level) ? 0x04 : 0x05;
 }
 
-int t300rs_send_buf(struct t300rs_device_entry *t300rs, u8 *send_buffer, size_t len)
+static int t300rs_send_buf(struct t300rs_device_entry *t300rs,
+		u8 *send_buffer, size_t len)
 {
 	int i;
 	/* check that send_buffer fits into our report */
@@ -481,7 +269,7 @@ int t300rs_send_buf(struct t300rs_device_entry *t300rs, u8 *send_buffer, size_t 
 	return 0;
 }
 
-int t300rs_send_int(struct t300rs_device_entry *t300rs)
+static int t300rs_send_int(struct t300rs_device_entry *t300rs)
 {
 	t300rs_send_buf(t300rs, t300rs->send_buffer, t300rs->buffer_length);
 	memset(t300rs->send_buffer, 0, t300rs->buffer_length);
@@ -496,7 +284,7 @@ static void t300rs_fill_header(struct t300rs_packet_header *packet_header,
 	packet_header->code = code;
 }
 
-int t300rs_play_effect(void *data, const struct tmff2_effect_state *state)
+static int t300rs_play_effect(void *data, const struct tmff2_effect_state *state)
 {
 	struct t300rs_device_entry *t300rs = data;
 	struct __packed t300rs_packet_play {
@@ -523,7 +311,7 @@ int t300rs_play_effect(void *data, const struct tmff2_effect_state *state)
 	return ret;
 }
 
-int t300rs_stop_effect(void *data, const struct tmff2_effect_state *state)
+static int t300rs_stop_effect(void *data, const struct tmff2_effect_state *state)
 {
 	struct t300rs_device_entry *t300rs = data;
 	struct __packed t300rs_packet_stop {
@@ -1024,7 +812,7 @@ static int t300rs_upload_periodic(struct t300rs_device_entry *t300rs,
 	return ret;
 }
 
-int t300rs_update_effect(void *data, const struct tmff2_effect_state *state)
+static int t300rs_update_effect(void *data, const struct tmff2_effect_state *state)
 {
 	struct t300rs_device_entry *t300rs = data;
 	switch (state->effect.type) {
@@ -1046,7 +834,7 @@ int t300rs_update_effect(void *data, const struct tmff2_effect_state *state)
 	}
 }
 
-int t300rs_upload_effect(void *data, const struct tmff2_effect_state *state)
+static int t300rs_upload_effect(void *data, const struct tmff2_effect_state *state)
 {
 	struct t300rs_device_entry *t300rs = data;
 	switch (state->effect.type) {
@@ -1068,109 +856,7 @@ int t300rs_upload_effect(void *data, const struct tmff2_effect_state *state)
 	}
 }
 
-static int t300rs_switch_mode(void *data, uint16_t mode)
-{
-	struct t300rs_device_entry *t300rs = data;
-	if (!t300rs)
-		return -ENODEV;
-
-	if(t300rs->mode == mode) /* already in specified mode */
-		return 0;
-
-	if (mode == 0)
-		/* go to normal mode */
-		usb_control_msg(t300rs->usbdev,
-				usb_sndctrlpipe(t300rs->usbdev, 0),
-				83, 0x41, 5, 0, 0, 0,
-				USB_CTRL_SET_TIMEOUT
-				);
-	else if (mode == 1)
-		/* go to advanced mode */
-		usb_control_msg(t300rs->usbdev,
-				usb_sndctrlpipe(t300rs->usbdev, 0),
-				83, 0x41, 3, 0, 0, 0,
-				USB_CTRL_SET_TIMEOUT
-				);
-	else
-		hid_warn(t300rs->hdev, "mode %i not supported\n", mode);
-
-
-	return 0;
-}
-
-static struct t300rs_alt_modes {
-	char *id;
-	char *label;
-	uint16_t mode;
-} t300rs_modes[] = {
-	{"base", "T300RS base", 0},
-	{"F1", "T300RS with F1 wheel attachment", 1}
-};
-
-static ssize_t t300rs_alt_mode_show(void *data, char *buf)
-{
-	struct t300rs_device_entry *t300rs = data;
-	ssize_t count = 0;
-	int i;
-	if (!t300rs)
-		return -ENODEV;
-
-	if (t300rs->attachment != T300RS_F1_ATTACHMENT)
-		/* we only support one base mode */
-		return scnprintf(buf, PAGE_SIZE, "%s: %s *\n",
-				t300rs_modes[0].id, t300rs_modes[0].label);
-
-	for (i = 0; i < ARRAY_SIZE(t300rs_modes); ++i) {
-		count += scnprintf(buf + count, PAGE_SIZE - count, "%s: %s",
-				t300rs_modes[i].id, t300rs_modes[i].label);
-
-		if (count >= PAGE_SIZE - 1)
-			return count;
-
-		if (t300rs_modes[i].mode == t300rs->mode)
-			count += scnprintf(buf + count, PAGE_SIZE - count, " *\n");
-		else
-			count += scnprintf(buf + count, PAGE_SIZE - count, "\n");
-
-		if (count >= PAGE_SIZE - 1)
-			return count;
-	}
-
-	return count;
-}
-
-static ssize_t t300rs_alt_mode_store(void *data, const char *buf, size_t count)
-{
-	struct t300rs_device_entry *t300rs = data;
-	int i, len, mode_len;
-	char *lbuf;
-	if (!t300rs)
-		return -ENODEV;
-
-	if (t300rs->attachment != T300RS_F1_ATTACHMENT)
-		return count; /* don't do anything */
-
-	lbuf = kasprintf(GFP_KERNEL, "%s", buf);
-	if (!lbuf)
-		return -ENOMEM;
-
-	len = strlen(buf);
-	for (i = 0; i < ARRAY_SIZE(t300rs_modes); ++i) {
-		mode_len = strlen(t300rs_modes[i].id);
-		if (mode_len > len)
-			continue;
-
-		if (strncmp(lbuf, t300rs_modes[i].id, mode_len) == 0) {
-			t300rs_switch_mode(data, t300rs_modes[i].mode);
-			break;
-		}
-	}
-
-	kfree(lbuf);
-	return count;
-}
-
-int t300rs_set_autocenter(void *data, uint16_t value)
+static int t300rs_set_autocenter(void *data, uint16_t value)
 {
 	struct t300rs_device_entry *t300rs = data;
 	struct __packed t300rs_packet_autocenter {
@@ -1207,7 +893,7 @@ int t300rs_set_autocenter(void *data, uint16_t value)
 	return ret;
 }
 
-int t300rs_set_gain(void *data, uint16_t gain)
+static int t300rs_set_gain(void *data, uint16_t gain)
 {
 	struct t300rs_device_entry *t300rs = data;
 	struct __packed t300rs_packet_gain {
@@ -1228,24 +914,28 @@ int t300rs_set_gain(void *data, uint16_t gain)
 	return ret;
 }
 
-int t300rs_set_range(void *data, uint16_t value)
+static int t300rs_set_range(void *data, uint16_t value)
 {
 	struct t300rs_device_entry *t300rs = data;
 	/* it's important that we don't use t300rs->send_buffer, as range can be
 	 * set from outside of the FFB environment, and we don't want to
 	 * accidentally overwrite any data. */
 	u8 *send_buffer = kzalloc(t300rs->buffer_length, GFP_KERNEL);
+	int min = t300rs->variant.range_min;
+	int max = t300rs->variant.range_max;
 	uint16_t scaled_value;
 	int ret;
 
-	if (value < 40) {
-		hid_info(t300rs->hdev, "value %i too small, clamping to 40\n", value);
-		value = 40;
+	if (value < min) {
+		hid_info(t300rs->hdev, "value %i too small, clamping to %i\n",
+				value, min);
+		value = min;
 	}
 
-	if (value > 1080) {
-		hid_info(t300rs->hdev, "value %i too large, clamping to 1080\n", value);
-		value = 1080;
+	if (value > max) {
+		hid_info(t300rs->hdev, "value %i too large, clamping to %i\n",
+				value, max);
+		value = max;
 	}
 
 	if (!send_buffer) {
@@ -1295,7 +985,7 @@ static int t300rs_send_close(struct t300rs_device_entry *t300rs)
 	return t300rs_send_int(t300rs);
 }
 
-int t300rs_open(void *data, int open_mode)
+static int t300rs_open(void *data, int open_mode)
 {
 	struct t300rs_device_entry *t300rs = data;
 	if (!t300rs)
@@ -1307,7 +997,7 @@ int t300rs_open(void *data, int open_mode)
 	return t300rs->open(t300rs->input_dev);
 }
 
-int t300rs_close(void *data, int open_mode)
+static int t300rs_close(void *data, int open_mode)
 {
 	struct t300rs_device_entry *t300rs = data;
 	int ret = 0;
@@ -1351,7 +1041,7 @@ static int t300rs_check_firmware(struct t300rs_device_entry *t300rs)
 	}
 
 	/* educated guess */
-	if (fw_response->fw_version < 31 && ret >= 0) {
+	if (fw_response->fw_version < t300rs->variant.min_drv && ret >= 0) {
 		hid_warn(t300rs->hdev,
 				"firmware version %i might be too old, consider updating\n",
 				fw_response->fw_version
@@ -1368,107 +1058,24 @@ out:
 	return ret;
 }
 
-static int t300rs_get_attachment(struct t300rs_device_entry *t300rs)
-{
-	/* taken directly from hid_tminit */
-	struct __packed t300rs_attachment_response
-	{
-		uint16_t type;
-
-		union {
-			struct __packed {
-				uint16_t field0;
-				uint16_t field1;
-				uint8_t attachment;
-				uint8_t model;
-				uint16_t field2;
-				uint16_t field3;
-				uint16_t field4;
-				uint16_t field5;
-			} a;
-
-			struct __packed {
-				uint16_t field0;
-				uint16_t field1;
-				uint8_t attachment;
-				uint8_t model;
-			} b;
-		};
-	} *response = kzalloc(sizeof(struct t300rs_attachment_response), GFP_KERNEL);
-	struct usb_ctrlrequest t300rs_attachment_rq = {
-		.bRequestType = 0xc1,
-		.bRequest = 73,
-		.wValue = 0,
-		.wIndex = 0,
-		.wLength = sizeof(struct t300rs_attachment_response)
-	};
-	int ret, attachment;
-	if (!response)
-		return -ENODEV;
-
-	ret = usb_control_msg(t300rs->usbdev,
-			usb_rcvctrlpipe(t300rs->usbdev, 0),
-			t300rs_attachment_rq.bRequest,
-			t300rs_attachment_rq.bRequestType,
-			t300rs_attachment_rq.wValue,
-			t300rs_attachment_rq.wIndex,
-			response,
-			sizeof(struct t300rs_attachment_response),
-			USB_CTRL_SET_TIMEOUT
-			);
-
-	if (ret < 0) {
-		hid_err(t300rs->hdev, "could not fetch attachment: %i\n", ret);
-		goto out;
-	}
-
-	if (response->type == cpu_to_le16(0x49)) {
-		attachment = response->a.attachment;
-	} else if (response->type == cpu_to_le16(0x47)) {
-		attachment = response->b.attachment;
-	} else {
-		hid_err(t300rs->hdev,
-				"unknown packet type %hx\n, please contact a maintainer",
-				response->type);
-		ret = -EINVAL;
-		goto out;
-	}
-
-	kfree(response);
-	return attachment;
-
-out:
-	kfree(response);
-	return ret;
-}
-
 static int t300rs_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
 {
-	struct t300rs_device_entry *t300rs = kzalloc(sizeof(struct t300rs_device_entry), GFP_KERNEL);
+	struct t300rs_device_entry *t300rs = tmff2->data;
 	struct list_head *report_list;
 	int ret;
-
-	if (!t300rs) {
-		ret = -ENOMEM;
-		goto t300rs_err;
-	}
 
 	t300rs->hdev = tmff2->hdev;
 	t300rs->input_dev = tmff2->input_dev;
 	t300rs->usbdev = to_usb_device(tmff2->hdev->dev.parent->parent);
 
-	if(t300rs->hdev->product == TMT300RS_PS4_NORM_ID)
-		t300rs->buffer_length = T300RS_PS4_BUFFER_LENGTH;
-	else
-		t300rs->buffer_length = T300RS_NORM_BUFFER_LENGTH;
-
+	t300rs->buffer_length = T300RS_BUFFER_LENGTH;
 	t300rs->send_buffer = kzalloc(t300rs->buffer_length, GFP_KERNEL);
 	if (!t300rs->send_buffer) {
 		ret = -ENOMEM;
 		goto send_err;
 	}
 
-	if ((ret = t300rs_check_firmware(t300rs)))
+	if (t300rs->variant.min_drv > 0 && (ret = t300rs_check_firmware(t300rs)))
 		goto firmware_err;
 
 	report_list = &t300rs->hdev->report_enum[HID_OUTPUT_REPORT].report_list;
@@ -1480,29 +1087,17 @@ static int t300rs_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
 	t300rs->open = t300rs->input_dev->open;
 	t300rs->close = t300rs->input_dev->close;
 
-	/* TODO: PS4 advanced mode? */
-	alt_mode = (t300rs->mode = (t300rs->hdev->product == TMT300RS_PS3_ADV_ID));
-	if ((t300rs->attachment = t300rs_get_attachment(t300rs)) < 0)
-		t300rs->attachment = T300RS_DEFAULT_ATTACHMENT;
-
-	/* everythin went OK */
-	tmff2->data = t300rs;
-	tmff2->params = t300rs_params;
-	tmff2->max_effects = T300RS_MAX_EFFECTS;
-	memcpy(tmff2->supported_effects, t300rs_effects, sizeof(t300rs_effects));
-
 	if (!open_mode)
 		t300rs_send_open(t300rs);
 
-	hid_info(t300rs->hdev, "force feedback for T300RS\n");
+	hid_info(t300rs->hdev, "force feedback for %s\n", t300rs->variant.name);
 	return 0;
 
 firmware_err:
 	kfree(t300rs->send_buffer);
 send_err:
 	kfree(t300rs);
-t300rs_err:
-	hid_err(tmff2->hdev, "failed initializing T300RS\n");
+	hid_err(tmff2->hdev, "failed initializing wheel\n");
 	return ret;
 }
 
@@ -1517,35 +1112,61 @@ static int t300rs_wheel_destroy(void *data)
 	return 0;
 }
 
-static __u8 *t300rs_wheel_fixup(struct hid_device *hdev, __u8 *rdesc,
-		unsigned int *rsize)
+static __u8 *t300rs_wheel_fixup(void *data,
+		__u8 *rdesc, unsigned int *rsize)
 {
-	switch (hdev->product) {
-		case TMT300RS_PS3_NORM_ID:
-		/* normal PS3 mode */
-		rdesc = t300rs_rdesc_nrm_fixed;
-		*rsize = sizeof(t300rs_rdesc_nrm_fixed);
-		break;
-
-		case TMT300RS_PS4_NORM_ID:
-		/* PS4 normal mode */
-		rdesc = t300rs_rdesc_ps4_fixed;
-		*rsize = sizeof(t300rs_rdesc_ps4_fixed);
-		break;
-
-		case TMT300RS_PS3_ADV_ID:
-		/* PS3 advanced mode */
-		rdesc = t300rs_rdesc_adv_fixed;
-		*rsize = sizeof(t300rs_rdesc_adv_fixed);
-		break;
-	}
-
+	struct t300rs_device_entry *t300rs = data;
+	rdesc = t300rs->variant.rdesc;
+	*rsize = t300rs->variant.rdesc_size;
 	return rdesc;
 }
 
-int t300rs_populate_api(struct tmff2_device_entry *tmff2)
+int t300rs_probe(struct tmff2_device_entry *tmff2)
 {
-	/* set callbacks */
+	struct t300rs_device_entry *t300rs = NULL;
+	struct t300rs_wheel_variant *variant = NULL;
+
+	struct usb_device *usbdev = to_usb_device(tmff2->hdev->dev.parent->parent);
+	uint16_t pid = tmff2->hdev->product;
+	uint16_t bcd = __le16_to_cpu(usbdev->descriptor.bcdDevice);
+
+	for (size_t i = 0; i < t300rs_variants_len; ++i) {
+		if (t300rs_variants[i].usb_pid != pid)
+			continue;
+
+		if (t300rs_variants[i].usb_bcd < 0) {
+			hid_warn(tmff2->hdev,
+					"catch-all device match; "
+					"please contact maintainer\n");
+			variant = &t300rs_variants[i];
+			break;
+		}
+
+		if (t300rs_variants[i].usb_bcd == bcd) {
+			variant = &t300rs_variants[i];
+			break;
+		}
+	}
+
+	/* return positive integer to indicate that other wheel families may still
+	 * be possible */
+	if (!variant)
+		return 1;
+
+	/* otherwise, we have a wheel. Allocate structure for it and populate
+	 * metadata, but wait for actual wheel initialization until tmff2 sets
+	 * up the HID interface */
+	t300rs = kzalloc(sizeof(*t300rs), GFP_KERNEL);
+	if (!t300rs)
+		return -ENOMEM;
+
+	t300rs->variant = *variant;
+
+	tmff2->data = t300rs;
+	tmff2->params = t300rs_params;
+	tmff2->max_effects = T300RS_MAX_EFFECTS;
+	memcpy(tmff2->supported_effects, t300rs_effects, sizeof(t300rs_effects));
+
 	tmff2->play_effect = t300rs_play_effect;
 	tmff2->upload_effect = t300rs_upload_effect;
 	tmff2->update_effect = t300rs_update_effect;
@@ -1558,11 +1179,517 @@ int t300rs_populate_api(struct tmff2_device_entry *tmff2)
 	tmff2->close = t300rs_close;
 	tmff2->set_gain = t300rs_set_gain;
 	tmff2->set_range = t300rs_set_range;
-	tmff2->switch_mode = t300rs_switch_mode;
-	tmff2->alt_mode_show = t300rs_alt_mode_show;
-	tmff2->alt_mode_store = t300rs_alt_mode_store;
 	tmff2->set_autocenter = t300rs_set_autocenter;
 	tmff2->wheel_fixup = t300rs_wheel_fixup;
 
 	return 0;
 }
+
+/* data */
+static u8 t300rs_ps3_rdesc[] = {
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x04, /* Usage (Joystick) */
+	0xa1, 0x01, /* Collection (Application) */
+	0x09, 0x01, /* Usage (Pointer) */
+	0xa1, 0x00, /* Collection (Physical) */
+	0x85, 0x07, /* Report ID (7) */
+	0x09, 0x30, /* Usage (X) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
+	0x35, 0x00, /* Physical minimum (0) */
+	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
+	0x75, 0x10, /* Report size (16) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x35, /* Usage (Rz) (Brake) */
+	0x26, 0xff, 0x03, /* Logical maximum (1023) */
+	0x46, 0xff, 0x03, /* Physical maximum (1023) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x32, /* Usage (Z) (Gas) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x31, /* Usage (Y) (Clutch) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
+	0x05, 0x09, /* Usage page (Button) */
+	0x19, 0x01, /* Usage minimum (1) */
+	0x29, 0x0d, /* Usage maximum (13) */
+	0x25, 0x01, /* Logical maximum (1) */
+	0x45, 0x01, /* Physical maximum (1) */
+	0x75, 0x01, /* Report size (1) */
+	0x95, 0x0d, /* Report count (13) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x75, 0x0b, /* Report size (13) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x03, /* Usage (Variable, Absolute, Constant) */
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x39, /* Usage (Hat Switch) */
+	0x25, 0x07, /* Logical maximum (7) */
+	0x46, 0x3b, 0x01, /* Physical maximum (315) */
+	0x55, 0x00, /* Unit exponent (0) */
+	0x65, 0x14, /* Unit (Eng Rot, Angular Pos) */
+	0x75, 0x04, /* Report size (4) */
+	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
+	0x65, 0x00, /* Unit (None) */
+	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
+	0x85, 0x60, /* Report ID (96), prev 10 */
+	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
+	0x09, 0x60, /* Usage (96), prev 10 */
+	0x75, 0x08, /* Report size (8) */
+	0x95, 0x3f, /* Report count (63) */
+	0x26, 0xff, 0x7f, /* Logical maximum (32767) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x46, 0xff, 0x7f, /* Physical maximum (32767) */
+	0x36, 0x00, 0x80, /* Physical minimum (-32768) */
+	0x91, 0x02, /* Output (Variable, Absolute) */
+	0x85, 0x02, /* Report ID (2) */
+	0x09, 0x02, /* Usage (2) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x14, /* Usage (20) */
+	0x85, 0x14, /* Report ID (20) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0xc0, /* End collection */
+	0xc0, /* End collection */
+};
+
+static u8 t300rs_ps4_rdesc[] = {
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x05, /* Usage (GamePad) */
+	0xa1, 0x01, /* Collection (Application) */
+	0x85, 0x01, /* Report ID (1) */
+	0x09, 0x00, /* Usage (U) (was X) */
+	0x09, 0x00, /* Usage (U) (was Y) */
+	0x09, 0x00, /* Usage (U) (was Z) */
+	0x09, 0x00, /* Usage (U) (was Rz)*/
+	0x15, 0x00, /* Logical minimum (0) */
+	0x26, 0xff, 0x00, /* Logical maximum (255) */
+	0x75, 0x08, /* Report size (8) */
+	0x95, 0x04, /* Report count (4) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x39, /* Usage (Hat Switch) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x25, 0x07, /* Logical maximum (7)*/
+	0x35, 0x00, /* Physical minimum (0) */
+	0x46, 0x3b, 0x01, /* Physical maximum (315) */
+	0x65, 0x14, /* Unit (Eng Rot, Angular Pos) */
+	0x75, 0x04, /* Report size (4) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
+	0x65, 0x00, /* Input (None) */
+	0x05, 0x09, /* Usage page (Button) */
+	0x19, 0x01, /* Usage minimum (1) */
+	0x29, 0x0e, /* Usage maximum (14) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x25, 0x01, /* Logical maximum (1) */
+	0x75, 0x01, /* Report size (1) */
+	0x95, 0x0e, /* Report size (14) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
+	0x09, 0x20, /* Usage (32) */
+	0x75, 0x06, /* Report size (6) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x00, /* Usage (U) (was Rx)*/
+	0x09, 0x00, /* Usage (U) (was Ry) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x26, 0xff, 0x00, /* Logical maximum (255) */
+	0x75, 0x08, /* Report size (8) */
+	0x95, 0x02, /* Report count (2) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x05, 0x01, /* Usage page (Vendor 1) */
+	/* constant zero? */
+	0x09, 0x00, /* Usage (33) */
+	0x95, 0x21, /* Report count (33) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	/* wheel */
+	0x09, 0x30, /* Usage (X) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
+	0x35, 0x00, /* Physical minimum (0) */
+	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
+	0x75, 0x10, /* Report size (16) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	/* gas */
+	0x09, 0x31, /* Usage (Y) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	/* brake */
+	0x09, 0x32, /* Usage (Z) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	/* clutch */
+	0x09, 0x35, /* Usage (Rz) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	/* stick shifter (check model no) */
+	0x05, 0x09, /* Usage page (Button) */
+	0x19, 0x0f, /* Usage minimum (15) */
+	0x29, 0x17, /* Usage maximum (23) */
+	0x15, 0x00, /* Logical minimum (1) */
+	0x25, 0x01, /* Logical maximum (1) */
+	0x75, 0x01, /* Report size (1) */
+	0x95, 0x08, /* Report count (8) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	/* no clue */
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x00, /* Usage (U) */
+	0x75, 0x08, /* Report size (8) */
+	0x95, 0x0c, /* Report count (12) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	/* continue unmodified */
+	0x06, 0x00, 0xff, /* Usage page (Vendor defined 1) */
+	0x85, 0x60, /* Report ID (5) (change to 0x60?) */
+	0x09, 0x60, /* Usage (34) (change to 0x60?) */
+	0x95, 0x1f, /* Report count (31) () */
+	0x91, 0x02, /* Output (Variable, Absolute) */
+	0x85, 0x03, /* Report ID (3) */
+	0x0a, 0x21, 0x27, /* ??? */
+	0x95, 0x2f, /* Report count (47) */
+	0xb1, 0x02, /* Feature (Data, Var, Abs) */
+	0xc0, /* End collection */
+
+	/* From here on out no clue */
+	0x06, 0xf0,
+	0xff, 0x09,
+	0x40, 0xa1,
+	0x01, 0x85,
+	0xf0, 0x09,
+	0x47, 0x95,
+	0x3f, 0xb1,
+	0x02, 0x85,
+	0xf1, 0x09,
+	0x48, 0x95,
+	0x3f, 0xb1,
+	0x02, 0x85,
+	0xf2, 0x09,
+	0x49, 0x95,
+	0x0f, 0xb1,
+	0x02, 0x85,
+	0xf3, 0x0a,
+	0x01, 0x47,
+	0x95, 0x07,
+	0xb1, 0x02,
+	0xc0,
+};
+
+static u8 t300rs_ps3_adv_rdesc[] = {
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x04, /* Usage (Joystick) */
+	0xa1, 0x01, /* Collection (Application) */
+	0x09, 0x01, /* Usage (Pointer) */
+	0xa1, 0x00, /* Collection (Physical) */
+	0x85, 0x07, /* Report ID (7) */
+	0x09, 0x30, /* Usage (X) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
+	0x35, 0x00, /* Physical minimum (0) */
+	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
+	0x75, 0x10, /* Report size (16) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x31, /* Usage (Y) */
+	0x26, 0xff, 0x03, /* Logical maximum (1023) */
+	0x46, 0xff, 0x03, /* Physical maximum (1023) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x35, /* Usage (Rz) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x36, /* Usage (Slider) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x81, 0x03, /* Input (Variable, Absolute, Constant) ? */
+	0x05, 0x09, /* Usage page (Button) */
+	0x19, 0x01, /* Usage minimum (1) */
+	0x29, 0x19, /* Usage maximum (25) */
+	0x25, 0x01, /* Logical maximum (1) */
+	0x45, 0x01, /* Physical maximum (1) */
+	0x75, 0x01, /* Report size (1) */
+	0x95, 0x19, /* Report count (25) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x75, 0x03, /* Report size (3) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x39, /* Usage (Hat Switch) */
+	0x25, 0x07, /* Logical maximum (7) */
+	0x46, 0x3b, 0x01, /* Physical maximum (315) */
+	0x55, 0x00, /* Unit exponent (0) */
+	0x65, 0x14, /* Unit (Eng Rot, Angular Pos) */
+	0x75, 0x04, /* Report size (4) */
+	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
+	0x65, 0x00, /* Unit (None) */
+	0x85, 0x60, /* Report ID (96), prev 10 */
+	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
+	0x09, 0x60, /* Usage (96), prev 10 (why?) */
+	0x75, 0x08, /* Report size (8) */
+	0x95, 0x3f, /* Report count (63) */
+	0x26, 0xff, 0x00, /* Logical maximum (255) */
+	0x46, 0xff, 0x00, /* Physical maximum (255) */
+	0x91, 0x02, /* Output (Variable, Absolute) */
+	0x85, 0x02, /* Report ID (2) */
+	0x09, 0x02, /* Usage (Mouse) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x14, /* Usage (20) */
+	0x85, 0x14, /* Report ID (20) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0xc0, /* End collection */
+	0xc0, /* End collection */
+};
+
+static u8 tx_rdesc[] = {
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x04, /* Usage (Joystick) */
+	0xa1, 0x01, /* Collection (Application) */
+	0x09, 0x01, /* Usage (Pointer) */
+	0xa1, 0x00, /* Collection (Physical) */
+	0x85, 0x07, /* Report ID (7) */
+	0x09, 0x30, /* Usage (X) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
+	0x35, 0x00, /* Physical minimum (0) */
+	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
+	0x75, 0x10, /* Report size (16) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x35, /* Usage (Rz) (Brake) */
+	0x26, 0xff, 0x03, /* Logical maximum (1023) */
+	0x46, 0xff, 0x03, /* Physical maximum (1023) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x32, /* Usage (Z) (Gas) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x31, /* Usage (Y) (Clutch) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
+	0x05, 0x09, /* Usage page (Button) */
+	0x19, 0x01, /* Usage minimum (1) */
+	0x29, 0x0d, /* Usage maximum (13) */
+	0x25, 0x01, /* Logical maximum (1) */
+	0x45, 0x01, /* Physical maximum (1) */
+	0x75, 0x01, /* Report size (1) */
+	0x95, 0x0d, /* Report count (13) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x75, 0x0b, /* Report size (13) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x03, /* Usage (Variable, Absolute, Constant) */
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x39, /* Usage (Hat Switch) */
+	0x25, 0x07, /* Logical maximum (7) */
+	0x46, 0x3b, 0x01, /* Physical maximum (315) */
+	0x55, 0x00, /* Unit exponent (0) */
+	0x65, 0x14, /* Unit (Eng Rot, Angular Pos) */
+	0x75, 0x04, /* Report size (4) */
+	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
+	0x65, 0x00, /* Unit (None) */
+	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
+	0x85, 0x60, /* Report ID (96), prev 10 */
+	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
+	0x09, 0x60, /* Usage (96), prev 10 */
+	0x75, 0x08, /* Report size (8) */
+	0x95, 0x3f, /* Report count (63) */
+	0x26, 0xff, 0x7f, /* Logical maximum (32767) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x46, 0xff, 0x7f, /* Physical maximum (32767) */
+	0x36, 0x00, 0x80, /* Physical minimum (-32768) */
+	0x91, 0x02, /* Output (Variable, Absolute) */
+	0x85, 0x02, /* Report ID (2) */
+	0x09, 0x02, /* Usage (2) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x14, /* Usage (20) */
+	0x85, 0x14, /* Report ID (20) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0xc0, /* End collection */
+	0xc0, /* End collection */
+};
+
+/* TODO a lot of wheels currently just reuse the T248 rdesc. Would be better to
+ * request Windows captures after the wheel has been picked up by the
+ * Thrustmaster drivers, as that seems to expose all the different buttons/FFB
+ * fields properly. */
+static u8 t248_rdesc[] = {
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x04, /* Usage (Joystick) */
+	0xa1, 0x01, /* Collection (Application) */
+	0x09, 0x01, /* Usage (Pointer) */
+	0xa1, 0x00, /* Collection (Physical) */
+	0x85, 0x07, /* Report ID (7) */
+	0x09, 0x30, /* Usage (X) */
+	0x15, 0x00, /* Logical minimum (0) */
+	0x27, 0xff, 0xff, 0x00, 0x00, /* Logical maximum (65535) */
+	0x35, 0x00, /* Physical minimum (0) */
+	0x47, 0xff, 0xff, 0x00, 0x00, /* Physical maximum (65535) */
+	0x75, 0x10, /* Report size (16) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x31, /* Usage (Y) TODO: clutch? */
+	0x26, 0xff, 0x03, /* Logical maximum (1023) */
+	0x46, 0xff, 0x03, /* Physical maximum (1023) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x35, /* Usage (Rz) TODO: brake? */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x36, /* Usage (Slider) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x75, 0x08, /* Report size (8) */
+	0x26, 0xff, 0x00, /* Logical maximum (255) */
+	0x46, 0xff, 0x00, /* Physical maximum (255) */
+	0x09, 0x40, /* Usage (Vx) TODO: what is this? */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x41, /* Usage (Vy) TODO: --||-- */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x33, /* Usage (Rx) TODO: --||-- */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x34, /* Usage (Ry) TODO: --||-- */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x32, /* Usage (Z) TODO: --||-- (gas?) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x37, /* Usage (Dial) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x05, 0x09, /* Usage page (Button) */
+	0x19, 0x01, /* Usage minimum (1) */
+	0x29, 0x1a, /* Usage maximum (13) */
+	0x25, 0x01, /* Logical maximum (1) */
+	0x45, 0x01, /* Physical maximum (1) */
+	0x75, 0x01, /* Report size (1) */
+	0x95, 0x1a, /* Report count (26) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x75, 0x06, /* Report size (6) */
+	0x95, 0x01, /* Report count (1) */
+	0x81, 0x03, /* Usage (Variable, Absolute, Constant) */
+	0x05, 0x01, /* Usage page (Generic Desktop) */
+	0x09, 0x39, /* Usage (Hat Switch) */
+	0x25, 0x07, /* Logical maximum (7) */
+	0x46, 0x3b, 0x01, /* Physical maximum (315) */
+	0x55, 0x00, /* Unit exponent (0) */
+	0x65, 0x14, /* Unit (Eng rot, Angular Pos) */
+	0x75, 0x04, /* Report size (4) */
+	0x81, 0x42, /* Input (Variable, Absolute, NullState) */
+	0x65, 0x00, /* Input (None) */
+	0x81, 0x03, /* Input (Variable, Absolute, Constant) */
+	0x85, 0x60, /* Report ID (96), prev 10 */
+	0x06, 0x00, 0xff, /* Usage page (Vendor 1) */
+	0x09, 0x60, /* Usage (96), prev 10 */
+	0x75, 0x08, /* Report size (8) */
+	0x95, 0x3f, /* Report count (63) */
+	0x26, 0xff, 0x00, /* Logical maximum (256) */
+	0x46, 0xff, 0x00, /* Physical maximum (256) */
+	0x91, 0x02, /* Output (Variable, Absolute) */
+	0x85, 0x02, /* Report ID (2) */
+	0x09, 0x02, /* Usage (2) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0x09, 0x14, /* Usage (20) */
+	0x85, 0x14, /* Report ID (20) */
+	0x81, 0x02, /* Input (Variable, Absolute) */
+	0xc0, /* End collection */
+	0xc0, /* End collection */
+};
+
+static struct t300rs_wheel_variant t300rs_variants[] = {
+	{
+		.name       = "T300RS PS3",
+		.usb_pid    = 0xb66e,
+		.usb_bcd    = 0x0100,
+		.min_drv    = 31,
+		.range_min  = 140,
+		.range_max  = 1080,
+		.rdesc      = t300rs_ps3_rdesc,
+		.rdesc_size = sizeof(t300rs_ps3_rdesc)
+	}, {
+		.name       = "T300RS PS4",
+		.usb_pid    = 0xb66d,
+		.usb_bcd    = 0x0100,
+		.min_drv    = 31,
+		.range_min  = 140,
+		.range_max  = 1080,
+		.rdesc      = t300rs_ps4_rdesc,
+		.rdesc_size = sizeof(t300rs_ps4_rdesc)
+	}, {
+		.name       = "T300RS PS3 Advanced mode",
+		.usb_pid    = 0xb66f,
+		.usb_bcd    = 0x0100,
+		.min_drv    = 31,
+		.range_min  = 140,
+		.range_max  = 1080,
+		.rdesc      = t300rs_ps3_adv_rdesc,
+		.rdesc_size = sizeof(t300rs_ps3_adv_rdesc)
+	}, {
+		/* apparently the T128 is identical down to the bcd. Really no
+		 * idea how to separate these two. */
+		.name       = "T248 / T128",
+		.usb_pid    = 0xb696,
+		.usb_bcd    = 0x0100,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 900,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	}, {
+		.name       = "T248R",
+		.usb_pid    = 0xb696,
+		.usb_bcd    = 0x0249,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 900,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	}, {
+		.name       = "TX",
+		.usb_pid    = 0xb669,
+		.usb_bcd    = -1,
+		.min_drv    = 58,
+		.range_min  = 140,
+		.range_max  = 900,
+		.rdesc      = tx_rdesc,
+		.rdesc_size = sizeof(tx_rdesc)
+	}, {
+		.name       = "TSXW",
+		.usb_pid    = 0xb692,
+		.usb_bcd    = -1,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 1080,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	}, {
+		.name       = "TS",
+		.usb_pid    = 0xb689,
+		.usb_bcd    = -1,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 1080,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	}, {
+		.name       = "T598 PS",
+		.usb_pid    = 0xb696,
+		.usb_bcd    = 0x598,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 1080,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	}, {
+		.name       = "T598 Xbox",
+		.usb_pid    = 0xb696,
+		.usb_bcd    = 0x599,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 1080,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	}, {
+		.name       = "T818",
+		.usb_pid    = 0xb696,
+		.usb_bcd    = 0x0111,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 900,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	}, {
+		.name       = "T-GT II",
+		.usb_pid    = 0xb684,
+		.usb_bcd    = 0x0700,
+		.min_drv    = -1,
+		.range_min  = 140,
+		.range_max  = 900,
+		.rdesc      = t248_rdesc,
+		.rdesc_size = sizeof(t248_rdesc)
+	},
+};
+
+static size_t t300rs_variants_len = ARRAY_SIZE(t300rs_variants);
