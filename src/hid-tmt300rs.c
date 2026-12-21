@@ -1087,6 +1087,8 @@ static int t300rs_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
 	t300rs->open = t300rs->input_dev->open;
 	t300rs->close = t300rs->input_dev->close;
 
+	usb_disable_autosuspend(t300rs->usbdev);
+
 	if (!open_mode)
 		t300rs_send_open(t300rs);
 
