@@ -7,11 +7,6 @@
 #include "hid-tmff2-compat.h"
 
 
-int open_mode = 1;
-module_param(open_mode, int, 0660);
-MODULE_PARM_DESC(open_mode,
-		"Whether to send mode change commands on open/close");
-
 int timer_msecs = DEFAULT_TIMER_PERIOD;
 module_param(timer_msecs, int, 0660);
 MODULE_PARM_DESC(timer_msecs,
@@ -493,40 +488,6 @@ static int tmff2_play(struct input_dev *dev, int effect_id, int value)
 	return 0;
 }
 
-static int tmff2_open(struct input_dev *dev)
-{
-	struct tmff2_device_entry *tmff2 = tmff2_from_input(dev);
-
-	if (!tmff2)
-		return -ENODEV;
-
-	if (tmff2->open)
-		return tmff2->open(tmff2->data, open_mode);
-
-	hid_err(tmff2->hdev, "no open callback set\n");
-	return -EINVAL;
-}
-
-static void tmff2_close(struct input_dev *dev)
-{
-	struct tmff2_device_entry *tmff2 = tmff2_from_input(dev);
-
-	if (!tmff2)
-		return;
-
-	/* since we're closing the device, no need to continue feeding it new data */
-	/* TODO: check somewhere that multiple users can't open us at the same
-	 * time */
-	cancel_delayed_work_sync(&tmff2->work);
-
-	if (tmff2->close) {
-		tmff2->close(tmff2->data, open_mode);
-		return;
-	}
-
-	hid_err(tmff2->hdev, "no close callback set\n");
-}
-
 static int tmff2_create_files(struct tmff2_device_entry *tmff2)
 {
 	struct device *dev = &tmff2->hdev->dev;
@@ -602,7 +563,7 @@ static int tmff2_wheel_init(struct tmff2_device_entry *tmff2)
 	INIT_DELAYED_WORK(&tmff2->work, tmff2_work_handler);
 
 	/* get parameters etc from backend */
-	if ((ret = tmff2->wheel_init(tmff2, open_mode)))
+	if ((ret = tmff2->wheel_init(tmff2)))
 		goto err;
 
 
@@ -640,12 +601,6 @@ static int tmff2_wheel_init(struct tmff2_device_entry *tmff2)
 	ff = tmff2->input_dev->ff;
 	ff->upload = tmff2_upload;
 	ff->playback = tmff2_play;
-
-	if (tmff2->open)
-		tmff2->input_dev->open = tmff2_open;
-
-	if (tmff2->close)
-		tmff2->input_dev->close = tmff2_close;
 
 	/* set defaults wherever possible */
 	if (tmff2->set_gain) {

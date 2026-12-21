@@ -36,9 +36,6 @@ struct t300rs_device_entry {
 
 	struct t300rs_wheel_variant variant;
 
-	int (*open)(struct input_dev *dev);
-	void (*close)(struct input_dev *dev);
-
 	u8 buffer_length;
 	u8 *send_buffer;
 };
@@ -973,45 +970,6 @@ static int t300rs_send_open(struct t300rs_device_entry *t300rs)
 	return t300rs_send_int(t300rs);
 }
 
-static int t300rs_send_close(struct t300rs_device_entry *t300rs)
-{
-	struct __packed t300rs_packet_open {
-		struct t300rs_setup_header header;
-	} *open_packet;
-
-	open_packet = (struct t300rs_packet_open *)t300rs->send_buffer;
-	open_packet->header.cmd = 0x01;
-
-	return t300rs_send_int(t300rs);
-}
-
-static int t300rs_open(void *data, int open_mode)
-{
-	struct t300rs_device_entry *t300rs = data;
-	if (!t300rs)
-		return -ENODEV;
-
-	if (open_mode && t300rs_send_open(t300rs))
-		hid_warn(t300rs->hdev, "failed sending open command\n");
-
-	return t300rs->open(t300rs->input_dev);
-}
-
-static int t300rs_close(void *data, int open_mode)
-{
-	struct t300rs_device_entry *t300rs = data;
-	int ret = 0;
-
-	if (!t300rs)
-		return -ENODEV;
-
-	if (open_mode && (ret = t300rs_send_close(t300rs)))
-		hid_warn(t300rs->hdev, "failed sending close command\n");
-
-	t300rs->close(t300rs->input_dev);
-	return ret;
-}
-
 static int t300rs_check_firmware(struct t300rs_device_entry *t300rs)
 {
 	int ret = 0;
@@ -1058,7 +1016,7 @@ out:
 	return ret;
 }
 
-static int t300rs_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
+static int t300rs_wheel_init(struct tmff2_device_entry *tmff2)
 {
 	struct t300rs_device_entry *t300rs = tmff2->data;
 	struct list_head *report_list;
@@ -1084,13 +1042,10 @@ static int t300rs_wheel_init(struct tmff2_device_entry *tmff2, int open_mode)
 	t300rs->report = list_entry(report_list->next, struct hid_report, list);
 	t300rs->ff_field = t300rs->report->field[0];
 
-	t300rs->open = t300rs->input_dev->open;
-	t300rs->close = t300rs->input_dev->close;
-
 	usb_disable_autosuspend(t300rs->usbdev);
 
-	if (!open_mode)
-		t300rs_send_open(t300rs);
+	/* 'open' device so FFB starts playing */
+	t300rs_send_open(t300rs);
 
 	hid_info(t300rs->hdev, "force feedback for %s\n", t300rs->variant.name);
 	return 0;
@@ -1177,8 +1132,6 @@ int t300rs_probe(struct tmff2_device_entry *tmff2)
 	tmff2->wheel_init = t300rs_wheel_init;
 	tmff2->wheel_destroy = t300rs_wheel_destroy;
 
-	tmff2->open = t300rs_open;
-	tmff2->close = t300rs_close;
 	tmff2->set_gain = t300rs_set_gain;
 	tmff2->set_range = t300rs_set_range;
 	tmff2->set_autocenter = t300rs_set_autocenter;

@@ -78,12 +78,10 @@ struct tmff2_device_entry {
 	int (*update_effect)(void *data, const struct tmff2_effect_state *state);
 	int (*stop_effect)(void *data, const struct tmff2_effect_state *state);
 
-	int (*wheel_init)(struct tmff2_device_entry *tmff2, int open_mode);
+	int (*wheel_init)(struct tmff2_device_entry *tmff2);
 	int (*wheel_destroy)(void *data);
 
 	/* optional callbacks */
-	int (*open)(void *data, int);
-	int (*close)(void *data, int);
 	int (*set_gain)(void *data, uint16_t gain);
 	int (*set_range)(void *data, uint16_t range);
 	/* switch_mode is required to not do anything if we're alredy in the
