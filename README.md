@@ -137,6 +137,10 @@ for wheels:
 + [T500 RS](https://github.com/Kimplul/hid-tmff2/issues/18)
 + [T818](https://github.com/Kimplul/hid-tmff2/issues/58)
 
+AI generated contributions will not be accepted, sorry.
+Bugs or code quality issues found with AI assistance are fine, but please write
+up the analyses in your own words :)
+
 ## Common issues and notes
 
 + If buttons work in games but there's no FFB, try
