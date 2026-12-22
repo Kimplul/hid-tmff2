@@ -158,6 +158,33 @@ static ssize_t friction_level_show(struct device *dev,
 }
 static DEVICE_ATTR_RW(friction_level);
 
+/*
+ * Queue the work handler, unless the device is going away. Checking the
+ * flag and queueing under the lock makes sure that nothing can queue the
+ * work anymore once tmff2_stop_work() has cleared the flag.
+ */
+static void tmff2_schedule_work(struct tmff2_device_entry *tmff2,
+				unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&tmff2->lock, flags);
+	if (tmff2->allow_scheduling)
+		schedule_delayed_work(&tmff2->work, delay);
+	spin_unlock_irqrestore(&tmff2->lock, flags);
+}
+
+static void tmff2_stop_work(struct tmff2_device_entry *tmff2)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&tmff2->lock, flags);
+	tmff2->allow_scheduling = 0;
+	spin_unlock_irqrestore(&tmff2->lock, flags);
+
+	cancel_delayed_work_sync(&tmff2->work);
+}
+
 static ssize_t range_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
@@ -381,8 +408,8 @@ static void tmff2_work_handler(struct work_struct *w)
 		hid_hw_wait(tmff2->hdev);
 	}
 
-	if (max_count && tmff2->allow_scheduling)
-		schedule_delayed_work(&tmff2->work, msecs_to_jiffies(timer_msecs));
+	if (max_count)
+		tmff2_schedule_work(tmff2, msecs_to_jiffies(timer_msecs));
 }
 
 static void tmff2_rewrite_rumble(struct ff_effect *effect)
@@ -472,8 +499,7 @@ static int tmff2_play(struct input_dev *dev, int effect_id, int value)
 
 	spin_unlock_irqrestore(&tmff2->lock, lock_flags);
 
-	if (!delayed_work_pending(&tmff2->work) && tmff2->allow_scheduling)
-		schedule_delayed_work(&tmff2->work, 0);
+	tmff2_schedule_work(tmff2, 0);
 
 	return 0;
 }
@@ -709,8 +735,7 @@ static int tmff2_probe(struct hid_device *hdev, const struct hid_device_id *id)
 
 init_err:
 	if (tmff2->input_dev) {
-		tmff2->allow_scheduling = 0;
-		cancel_delayed_work_sync(&tmff2->work);
+		tmff2_stop_work(tmff2);
 		tmff2_remove_files(tmff2);
 		kfree(tmff2->states);
 	}
@@ -749,8 +774,7 @@ static void tmff2_remove(struct hid_device *hdev)
 	if (!tmff2)
 		return;
 
-	tmff2->allow_scheduling = 0;
-	cancel_delayed_work_sync(&tmff2->work);
+	tmff2_stop_work(tmff2);
 
 	tmff2_remove_files(tmff2);
 
