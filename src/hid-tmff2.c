@@ -716,13 +716,19 @@ static int tmff2_wheel_init(struct tmff2_device_entry *tmff2)
 		tmff2->switch_mode(tmff2->data, alt_mode);
 
 	/* create files */
+	/*
+	 * Allow scheduling before the sysfs files appear, so that a value
+	 * written to them right away is applied and not just left pending.
+	 */
+	tmff2->allow_scheduling = 1;
+
 	if ((ret = tmff2_create_files(tmff2)))
 		goto file_err;
 
-	tmff2->allow_scheduling = 1;
 	return 0;
 
 file_err:
+	tmff2_stop_work(tmff2);
 	input_ff_destroy(tmff2->input_dev);
 ff_err:
 	kfree(tmff2->states);
