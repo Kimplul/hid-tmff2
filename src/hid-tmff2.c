@@ -189,6 +189,7 @@ static ssize_t range_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct tmff2_device_entry *tmff2 = tmff2_from_hdev(to_hid_device(dev));
+	unsigned long flags;
 	unsigned int value;
 	int ret;
 
@@ -200,10 +201,16 @@ static ssize_t range_store(struct device *dev,
 		return ret;
 	}
 
-	if (tmff2->set_range) {
-		if ((ret = tmff2->set_range(tmff2->data, value)))
-			return ret;
-	}
+	if (!tmff2->set_range)
+		return count;
+
+	/* Defer to workqueue: store pending range and schedule */
+	spin_lock_irqsave(&tmff2->lock, flags);
+	tmff2->pending_range = min_t(unsigned int, value, U16_MAX);
+	__set_bit(FF_EFFECT_QUEUE_RANGE, &tmff2->pending_flags);
+	spin_unlock_irqrestore(&tmff2->lock, flags);
+
+	tmff2_schedule_work(tmff2, 0);
 
 	return count;
 }
@@ -335,13 +342,13 @@ static void tmff2_work_handler(struct work_struct *w)
 	unsigned long time_now;
 	__u16 effect_delay, effect_length;
 
-	uint16_t pending_gain = 0, pending_autocenter = 0;
-	bool set_gain = 0, set_autocenter = 0;
+	uint16_t pending_gain = 0, pending_autocenter = 0, pending_range = 0;
+	bool set_gain = 0, set_autocenter = 0, set_range = 0;
 
 	if (!tmff2)
 		return;
 
-	/* Apply pending control changes (gain/autocenter) in process context */
+	/* Apply pending control changes (gain/autocenter/range) in process context */
 	spin_lock_irqsave(&tmff2->lock, lock_flags);
 
 	if (test_bit(FF_EFFECT_QUEUE_GAIN, &tmff2->pending_flags)) {
@@ -356,6 +363,12 @@ static void tmff2_work_handler(struct work_struct *w)
 		set_autocenter = 1;
 	}
 
+	if (test_bit(FF_EFFECT_QUEUE_RANGE, &tmff2->pending_flags)) {
+		pending_range = tmff2->pending_range;
+		__clear_bit(FF_EFFECT_QUEUE_RANGE, &tmff2->pending_flags);
+		set_range = 1;
+	}
+
 	spin_unlock_irqrestore(&tmff2->lock, lock_flags);
 
 	if (set_gain && tmff2->set_gain)
@@ -363,6 +376,9 @@ static void tmff2_work_handler(struct work_struct *w)
 
 	if (set_autocenter && tmff2->set_autocenter)
 		tmff2->set_autocenter(tmff2->data, pending_autocenter);
+
+	if (set_range && tmff2->set_range)
+		tmff2->set_range(tmff2->data, pending_range);
 
 	for (effect_id = 0; effect_id < tmff2->max_effects; ++effect_id) {
 		unsigned long actions = 0;
