@@ -67,6 +67,10 @@ struct tmff2_device_entry {
 
 	int allow_scheduling;
 
+        /* T-GT II rotary encoder state */
+        u8 tgt2_encoder_prev[4];
+        bool tgt2_encoder_initialized;
+
 	/* fields relevant to each actual device (T300, T248...) */
 	void *data;
 	unsigned long params;
