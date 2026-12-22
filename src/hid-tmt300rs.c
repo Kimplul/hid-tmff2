@@ -1052,8 +1052,8 @@ static int t300rs_wheel_init(struct tmff2_device_entry *tmff2)
 
 firmware_err:
 	kfree(t300rs->send_buffer);
+	t300rs->send_buffer = NULL;
 send_err:
-	kfree(t300rs);
 	hid_err(tmff2->hdev, "failed initializing wheel\n");
 	return ret;
 }
